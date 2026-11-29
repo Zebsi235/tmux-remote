@@ -16,6 +16,7 @@ android {
         versionName = "0.4.2"
         // Phones only; keeps the speech library out of the APK three more times.
         ndk { abiFilters += "arm64-v8a" }
+        manifestPlaceholders["appLabel"] = "Tmux Remote"
     }
 
     signingConfigs {
@@ -34,6 +35,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Try-out build of the voice branch: installs next to the released app.
+            applicationIdSuffix = ".voice"
+            versionNameSuffix = "-voice"
+            manifestPlaceholders["appLabel"] = "Tmux Voice"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
