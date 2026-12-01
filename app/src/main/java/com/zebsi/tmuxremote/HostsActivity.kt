@@ -54,6 +54,10 @@ class HostsActivity : Activity() {
                     Log.i("TmuxRemoteSpeech", "$lang (${SystemClock.elapsedRealtime() - t0} ms): $it")
                 }
             }
+            // The same for the packed voice: say a text and write the time to the first sound to the log.
+            intent.getStringExtra("saytest")?.let { text ->
+                Speaker.say(text) { Log.i("TmuxRemoteSpeech", "saytest: first sound after $it ms") }
+            }
         }
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(0x10, 0x14, 0x18)) }

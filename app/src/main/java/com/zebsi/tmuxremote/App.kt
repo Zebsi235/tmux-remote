@@ -22,7 +22,8 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         Store.init(this)
-        val nm = getSystemService(NotificationManager::class.java)
+        CrashLog.init(this)
+        val nm =getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_KEEP, "Watching sessions", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Shown while the app stays connected in the background."

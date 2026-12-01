@@ -13,6 +13,18 @@ import org.vosk.android.RecognitionListener
 import org.vosk.android.SpeechService
 import org.vosk.android.SpeechStreamService
 
+private val SEND_WORDS = setOf("send", "enter", "senden", "abschicken", "absenden")
+
+/**
+ * True when a dictated sentence is nothing but the spoken command to send ("send", "enter",
+ * "senden", "abschicken"), said on its own after a short pause. Inside a sentence the same
+ * words are ordinary text.
+ */
+fun isSendWord(sentence: String): Boolean {
+    val words = sentence.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return words.size in 1..2 && words.all { it in SEND_WORDS }
+}
+
 /**
  * Speech to text on the phone itself (Vosk). The German and English models ship inside the APK
  * (assets/speech/<lang>) and are copied to the app's storage on first use, because the
@@ -37,8 +49,8 @@ object Dictation {
     private var service: SpeechService? = null
     private var session = 0
 
-    /** Copy assets/speech/<lang> to files/speech/<lang> once per model version. */
-    private fun unpack(ctx: Context, lang: String): File {
+    /** Copy assets/speech/<lang> to files/speech/<lang> once per model version. Also used for the voice. */
+    fun unpack(ctx: Context, lang: String): File {
         val dir = File(ctx.filesDir, "speech/$lang")
         val want = ctx.assets.open("speech/$lang/MODEL_NAME").use { String(it.readBytes()).trim() }
         val mark = File(dir, ".unpacked")
@@ -93,18 +105,29 @@ object Dictation {
                         val svc = SpeechService(rec, 16000f)
                         service = svc
                         svc.startListening(object : RecognitionListener {
+                            // The microphone also hears the phone reading a reply out. A sentence
+                            // that overlaps with that is the phone's own voice and is dropped.
+                            var echo = false
+
+                            private fun own(): Boolean {
+                                val was = echo || Speaker.isSpeaking
+                                echo = false
+                                return was
+                            }
+
                             override fun onPartialResult(hypothesis: String?) {
-                                if (mine == session) cb.onPartial(text(hypothesis, "partial"))
+                                if (Speaker.isSpeaking) echo = true
+                                if (mine == session) cb.onPartial(if (echo) "" else text(hypothesis, "partial"))
                             }
 
                             override fun onResult(hypothesis: String?) {
                                 val t = text(hypothesis, "text")
-                                if (mine == session && t.isNotEmpty()) cb.onText(t)
+                                if (!own() && mine == session && t.isNotEmpty()) cb.onText(t)
                             }
 
                             override fun onFinalResult(hypothesis: String?) {
                                 val t = text(hypothesis, "text")
-                                if (t.isNotEmpty()) cb.onText(t)
+                                if (!own() && t.isNotEmpty()) cb.onText(t)
                             }
 
                             override fun onError(exception: Exception?) {

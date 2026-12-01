@@ -1,16 +1,50 @@
 package com.zebsi.tmuxremote
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.ToneGenerator
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
+import android.util.Log
+import com.k2fsa.sherpa.onnx.OfflineTts
+import com.k2fsa.sherpa.onnx.OfflineTtsConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
+import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Speaks short texts with the phone's own text-to-speech engine. Call from the main thread.
- * The engine is started on first use and kept; texts that arrive before it is ready wait.
+ * Speaks short texts. Call from the main thread.
+ *
+ * English is spoken by the voice packed into the app (a Piper voice run by sherpa-onnx, in
+ * assets/speech/voice-en, see tools/fetch_speech_models.sh): it sounds far less like a machine
+ * than the phone's own engine and also runs on the phone. Without that voice in the build, in
+ * German, or when it fails to load, the phone's text-to-speech engine speaks instead. That
+ * engine is started on first use and kept; texts that arrive before it is ready wait.
  */
 object Speaker {
+    private const val TAG = "TmuxRemoteVoice"
+    private const val VOICE = "voice-en"
+    private val ui = Handler(Looper.getMainLooper())
     private var appContext: Context? = null
+
+    // The packed voice. Texts are made into sound and played one after the other on one thread.
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "voice").apply { isDaemon = true } }
+    private val pending = AtomicInteger(0)
+    @Volatile private var epoch = 0 // raised by stop(): what is playing or waiting ends
+    @Volatile private var track: AudioTrack? = null
+    @Volatile private var voiceBroken = false
+    private var hasVoice: Boolean? = null
+    private var voice: OfflineTts? = null // worker thread only
+
+    // The phone's own engine.
     private var tts: TextToSpeech? = null
     private var ready = false
     private val waiting = ArrayList<String>()
@@ -22,11 +56,91 @@ object Speaker {
         appContext = context.applicationContext
     }
 
-    val isSpeaking: Boolean get() = tts?.isSpeaking == true
+    val isSpeaking: Boolean get() = pending.get() > 0 || tts?.isSpeaking == true
 
-    fun say(text: String) {
+    private fun packed(ctx: Context): Boolean =
+        hasVoice ?: (!ctx.assets.list("speech/$VOICE").isNullOrEmpty()).also { hasVoice = it }
+
+    /** [done] (for the self-test) gets the milliseconds until the first sound, or -1 when the packed voice did not speak. */
+    fun say(text: String, done: ((Long) -> Unit)? = null) {
         if (text.isBlank()) return
         val ctx = appContext ?: return
+        if (Store.speechLang == "en" && !voiceBroken && packed(ctx)) {
+            val mine = epoch
+            pending.incrementAndGet()
+            worker.execute {
+                var first = -1L
+                try {
+                    // The library reads the text as plain UTF-8, which Java does not hand over for
+                    // signs beyond the basic plane (emoji), and it has nothing to say without a letter.
+                    val plain = text.filter { !it.isSurrogate() && !it.isISOControl() }
+                    if (mine == epoch && plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "packed voice failed", e)
+                    voiceBroken = true
+                    ui.post { if (mine == epoch) sayWithPhone(ctx, text) }
+                } finally {
+                    pending.decrementAndGet()
+                    done?.let { ui.post { it(first) } }
+                }
+            }
+            return
+        }
+        sayWithPhone(ctx, text)
+    }
+
+    private fun loadVoice(ctx: Context): OfflineTts {
+        val dir = Dictation.unpack(ctx, VOICE)
+        val onnx = dir.listFiles { f -> f.name.endsWith(".onnx") }?.firstOrNull() ?: error("no voice model in $dir")
+        val vits = OfflineTtsVitsModelConfig().apply {
+            model = onnx.absolutePath
+            tokens = File(dir, "tokens.txt").absolutePath
+            dataDir = File(dir, "espeak-ng-data").absolutePath
+        }
+        return OfflineTts(config = OfflineTtsConfig().apply { model = OfflineTtsModelConfig().apply { this.vits = vits; numThreads = 2 } })
+    }
+
+    /** Worker thread: sound is made sentence by sentence and played as it comes. Returns ms to the first sound. */
+    private fun speakPacked(ctx: Context, text: String, mine: Int): Long {
+        val t0 = SystemClock.elapsedRealtime()
+        val engine = voice ?: loadVoice(ctx).also { voice = it }
+        val rate = engine.sampleRate()
+        val out = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(maxOf(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT), rate * 2))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+        var frames = 0
+        var first = -1L
+        try {
+            track = out
+            out.play()
+            // A real class, not a lambda: the library looks the method up by its exact
+            // signature (float array in, Integer out), which a compiled lambda does not have.
+            val play = object : Function1<FloatArray, Int> {
+                override fun invoke(samples: FloatArray): Int {
+                    if (mine != epoch) return 0
+                    if (first < 0) first = SystemClock.elapsedRealtime() - t0
+                    out.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+                    frames += samples.size
+                    return 1
+                }
+            }
+            engine.generateWithCallback(text, 0, 1.0f, play)
+            // The last second is still in the buffer: wait until it is out.
+            val end = SystemClock.elapsedRealtime() + frames * 1000L / rate + 2000
+            while (mine == epoch && out.playbackHeadPosition < frames && SystemClock.elapsedRealtime() < end) Thread.sleep(40)
+        } finally {
+            track = null
+            runCatching { out.stop() }
+            out.release()
+        }
+        Log.i(TAG, "said ${frames * 1000L / rate} ms of sound, first after $first ms")
+        return first
+    }
+
+    private fun sayWithPhone(ctx: Context, text: String) {
         if (tts == null) {
             waiting.add(text)
             tts = TextToSpeech(ctx) { status ->
@@ -57,8 +171,19 @@ object Speaker {
         engine.speak(text, TextToSpeech.QUEUE_ADD, null, "say-" + SystemClock.uptimeMillis())
     }
 
+    /** A short tone: "heard you, it is sent". Comes at once, before any reply can. */
+    fun ack() {
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+            ui.postDelayed({ tone.release() }, 600)
+        }
+    }
+
     /** Be quiet now and forget what was queued. */
     fun stop() {
+        epoch++
+        track?.let { t -> runCatching { t.pause(); t.flush() } }
         waiting.clear()
         tts?.stop()
     }

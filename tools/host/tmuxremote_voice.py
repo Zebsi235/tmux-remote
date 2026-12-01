@@ -2,9 +2,14 @@
 """Host side of Tmux Remote's spoken replies, as two Claude Code hooks.
 
   tmuxremote_voice.py prompt   UserPromptSubmit: when the phone is listening to this tmux
-                               session, ask Claude to end its reply with a line for the ear.
-  tmuxremote_voice.py stop     Stop: take that line from the reply and append it to
-                               ~/.cache/tmuxremote/say.log, where the app picks it up.
+                               session, ask Claude for a short spoken line before it starts
+                               working and one at the end of its reply. It also leaves a
+                               small watcher behind that passes the first line ("okay, I'll
+                               look at that") on as soon as Claude has written it, so the
+                               listener is not left waiting in silence while the work runs.
+  tmuxremote_voice.py stop     Stop: take the closing line from the reply.
+
+Spoken lines are appended to ~/.cache/tmuxremote/say.log, where the app picks them up.
 
 The phone marks a session as "listening" by writing the current time into the tmux session
 option @tmuxremote_voice every few seconds. Without a fresh mark both hooks do nothing, so they
@@ -24,15 +29,20 @@ FRESH_SECONDS = 180
 LOG = os.path.expanduser("~/.cache/tmuxremote/say.log")
 PROMPT_FILE = os.path.expanduser("~/.config/tmuxremote/voice_prompt.txt")
 KEEP_LINES = 200
+TURN = "@tmuxremote_voice_turn"  # set while a spoken turn runs, to a value of its own per turn
+SAID = "@tmuxremote_voice_said"  # the opening line already spoken in this turn
+WATCH_SECONDS = 180  # how long the watcher waits for the opening line
 
-DEFAULT_PROMPT = f"""The user is listening on their phone: only the last line of your reply is read out to them, the rest stays on the screen. Their message was dictated, so expect wrong or missing words and go by the likely meaning.
+DEFAULT_PROMPT = f"""The user is listening on their phone: only lines that start with {MARK} are read out to them, the rest stays on the screen. Their message was dictated, so expect wrong or missing words and go by the likely meaning.
+
+If the answer needs tools or more than a moment, first write one line that starts with {MARK} before anything else: a few natural words that show you understood and what you will do now, like "Okay, I'll look at the build log." It is spoken at once, so they know you are on it. Skip it when you can answer straight away.
 
 Do the work as usual. Then end your reply with one line that starts with {MARK} and holds what you would say out loud to a colleague sitting next to you:
 - one to three short sentences in plain words, in the language they spoke
 - the outcome first, then the one thing you need from them, if anything
 - no code, file paths, commands, lists, tables or symbols; say numbers only when they matter
 - for small talk or a quick question, the {MARK} line is simply your answer, like in a conversation
-Do not explain this line or mention that it is read out."""
+Do not explain these lines or mention that they are read out."""
 
 
 def tmux(*args):
@@ -45,9 +55,16 @@ def tmux(*args):
 
 def session_id():
     pane = os.environ.get("TMUX_PANE")
-    if not pane:
-        return ""
-    return tmux("display-message", "-p", "-t", pane, "#{session_id}")
+    if pane:
+        return tmux("display-message", "-p", "-t", pane, "#{session_id}")
+    # Not started inside tmux (a session that was moved to the background and is only shown
+    # in a pane): speak into the session the phone has on screen right now, if there is one.
+    best, newest = "", 0
+    for line in tmux("list-sessions", "-F", "#{session_id} #{@tmuxremote_voice}").splitlines():
+        sid, _, stamp = line.partition(" ")
+        if stamp.isdigit() and int(stamp) > newest and abs(time.time() - int(stamp)) < FRESH_SECONDS:
+            best, newest = sid, int(stamp)
+    return best
 
 
 def listening(sid):
@@ -59,7 +76,7 @@ def last_reply_from_transcript(path):
     """Text of the assistant's messages after the last thing the user typed."""
     texts = []
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
                     e = json.loads(line)
@@ -98,6 +115,55 @@ def spoken_part(reply):
     return " ".join(parts[:2])[:240], False
 
 
+def opening_line(reply):
+    """The spoken line a reply starts with, said before the work begins."""
+    for line in reply.splitlines():
+        line = line.strip()
+        if line.startswith(MARK):
+            return for_the_ear(line[len(MARK):])[:240]
+        if line:
+            return ""
+    return ""
+
+
+def first_text_since(path, offset):
+    """The first text Claude wrote into the transcript after byte offset, or None while there is none."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            new = f.read()
+    except OSError:
+        return None
+    for raw in new.split(b"\n")[:-1]:  # the last piece may be a line still being written
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        content = (e.get("message") or {}).get("content")
+        if e.get("type") == "assistant" and isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    return b["text"]
+    return None
+
+
+def watch(path, sid, turn, offset):
+    """Runs beside the turn: speak the reply's opening line as soon as it is in the transcript."""
+    end = time.time() + WATCH_SECONDS
+    while time.time() < end:
+        time.sleep(0.3)
+        if tmux("show-options", "-t", sid, "-qv", TURN) != turn:
+            return  # the turn is over, or a new one began
+        text = first_text_since(path, offset)
+        if text is None:
+            continue
+        line = opening_line(text)
+        if line:
+            tmux("set-option", "-t", sid, SAID, line)
+            append(sid, line)
+        return
+
+
 def append(sid, text):
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     line = f"{int(time.time())}\t{sid}\t{text}\n"
@@ -117,6 +183,9 @@ def append(sid, text):
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "watch":
+        watch(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]))
+        return
     try:
         data = json.load(sys.stdin)
     except ValueError:
@@ -126,10 +195,21 @@ def main():
         return
 
     if mode == "prompt":
+        tmux("set-option", "-t", sid, "-u", SAID)
         if not listening(sid):
-            tmux("set-option", "-t", sid, "-u", "@tmuxremote_voice_turn")
+            tmux("set-option", "-t", sid, "-u", TURN)
             return
-        tmux("set-option", "-t", sid, "@tmuxremote_voice_turn", "1")
+        turn = str(time.time_ns())
+        tmux("set-option", "-t", sid, TURN, turn)
+        path = data.get("transcript_path") or ""
+        if path:
+            try:
+                offset = os.path.getsize(path)
+            except OSError:
+                offset = 0
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "watch", path, sid, turn, str(offset)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
         try:
             with open(PROMPT_FILE, encoding="utf-8") as f:
                 prompt = f.read().strip() or DEFAULT_PROMPT
@@ -138,14 +218,16 @@ def main():
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": prompt}}))
 
     elif mode == "stop":
-        if tmux("show-options", "-t", sid, "-qv", "@tmuxremote_voice_turn") != "1":
+        if not tmux("show-options", "-t", sid, "-qv", TURN):
             return
-        tmux("set-option", "-t", sid, "-u", "@tmuxremote_voice_turn")
+        said = tmux("show-options", "-t", sid, "-qv", SAID)
+        tmux("set-option", "-t", sid, "-u", TURN)
+        tmux("set-option", "-t", sid, "-u", SAID)
         reply = data.get("last_assistant_message") or ""
         if not isinstance(reply, str) or not reply:
             reply = last_reply_from_transcript(data.get("transcript_path") or "")
         text, _ = spoken_part(reply)
-        if text:
+        if text and text != said:
             append(sid, text)
 
 

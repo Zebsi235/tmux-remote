@@ -114,6 +114,11 @@ object Store {
         get() = prefs.getBoolean("askedBattery", false)
         set(v) = prefs.edit().putBoolean("askedBattery", v).apply()
 
+    /** Time of the newest process end that [CrashLog] has already noted. */
+    var exitSeen: Long
+        get() = prefs.getLong("exitSeen", 0L)
+        set(v) = prefs.edit().putLong("exitSeen", v).apply()
+
     /** Read out the short spoken line of each reply in the session on screen. */
     var speakReplies: Boolean
         get() = prefs.getBoolean("speakReplies", false)

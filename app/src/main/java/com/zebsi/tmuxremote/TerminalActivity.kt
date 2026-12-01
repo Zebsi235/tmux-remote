@@ -521,7 +521,10 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
 
     private fun langName() = if (Store.speechLang == "de") "Deutsch" else "English"
 
-    /** Microphone key: speech is typed into the terminal at the cursor (no Enter) until tapped again. */
+    /**
+     * Microphone key: speech is typed into the terminal at the cursor until tapped again. Enter
+     * is only pressed when "send" is said on its own, see [isSendWord].
+     */
     override fun dictate() {
         Speaker.stop()
         if (dictating) {
@@ -543,7 +546,13 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             }
 
             override fun onText(text: String) {
-                session.write("$text ")
+                // "send" said on its own presses Enter, so a message can go out without a tap.
+                if (isSendWord(text)) {
+                    session.write("\r")
+                    Speaker.ack()
+                } else {
+                    session.write("$text ")
+                }
                 if (dictating) heardBar.text = "🎤 Listening (${langName()})… tap 🎤 to stop"
             }
 
@@ -577,7 +586,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             PGUP, PGDN  page up and down in programs like less or vim.
             PFX  the tmux prefix (Ctrl-b unless the host uses another). Then one more key, e.g. c = new window, d = detach, z = zoom pane.
             CTRL, ALT  apply to the next key you type: CTRL then c = Ctrl-C. Tap twice to keep it on, once more to turn it off.
-            🎤  dictation: speak, and the words are typed into the terminal. Tap again to stop. Hold to switch Deutsch/English.
+            🎤  dictation: speak, and the words are typed into the terminal. Pause, then say "send" (or "senden") to press Enter. Tap again to stop. Hold to switch Deutsch/English.
             PASTE  insert the clipboard. Hold to open the message box.
             ⌨  show or hide the keyboard. Hold to show or hide the top bar.
         """.trimIndent()

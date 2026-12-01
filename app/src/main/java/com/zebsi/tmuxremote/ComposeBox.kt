@@ -30,6 +30,7 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
     private fun langLabel(l: String) = if (l == "de") "Deutsch" else "English"
 
     fun show() {
+        var sendNow = {}
         val input = EditText(a).apply {
             setText(draft)
             setSelection(draft.length)
@@ -75,6 +76,11 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
                 }
 
                 override fun onText(text: String) {
+                    if (isSendWord(text)) {
+                        Speaker.ack()
+                        sendNow()
+                        return
+                    }
                     insert(text)
                     if (listening) heard.text = "Listening…"
                 }
@@ -121,6 +127,11 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
             .setNeutralButton("Insert only") { _, _ -> sent = true; send(input.text.toString(), false) }
             .setNegativeButton("Cancel", null)
             .create()
+        sendNow = {
+            sent = true
+            send(input.text.toString(), true)
+            dialog.dismiss()
+        }
         dialog.setOnDismissListener {
             stop()
             // Cancelled text is kept for the next time.

@@ -558,6 +558,7 @@ object TmuxLink {
                 }
             }
             ui.post { listener?.onState(st) }
+            CrashLog.upload { script -> exec(c, script).status == 0 }
             if (Store.speakReplies && tty.isNotEmpty()) {
                 val said = exec(c, TmuxScripts.sayPoll(tty, sayOffset))
                 if (g == gen && said.status == 0) {

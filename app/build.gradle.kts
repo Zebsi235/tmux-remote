@@ -76,6 +76,8 @@ dependencies {
     // Offline speech recognition (models in assets/speech, see tools/fetch_speech_models.sh).
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
+    // Runs the packed voice for spoken replies (fetched by tools/fetch_speech_models.sh, not on Maven Central).
+    implementation(files("libs/sherpa-onnx-1.13.8.aar"))
 
     testImplementation("junit:junit:4.13.2")
 }
