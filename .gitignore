@@ -10,6 +10,8 @@ local.properties
 # Downloaded by tools/fetch_speech_models.sh
 .cache/
 app/src/main/assets/speech/
+app/libs/
+__pycache__/
 
 # Release signing, never committed
 keystore.properties

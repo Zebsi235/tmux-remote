@@ -22,7 +22,8 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         Store.init(this)
-        val nm = getSystemService(NotificationManager::class.java)
+        CrashLog.init(this)
+        val nm =getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CH_KEEP, "Watching sessions", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Shown while the app stays connected in the background."
@@ -34,10 +35,18 @@ class App : Application() {
                 description = "A watched session went quiet or rang the bell."
             }
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_CALL, "Voice call", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shown while a call with a session is running."
+                setShowBadge(false)
+            }
+        )
         val ui = Handler(Looper.getMainLooper())
         TmuxLink.keepAliveHook = { on -> ui.post { KeepAliveService.set(this, on) } }
         TmuxLink.busyHook = { busy -> ui.post { KeepAliveService.hold(busy) } }
         TmuxLink.alertSink = { host, alert -> ui.post { postAlert(host, alert) } }
+        Speaker.init(this)
+        TmuxLink.speakSink = { text -> ui.post { Speaker.say(text) } }
     }
 
     private fun postAlert(host: Host, alert: Alert) {
@@ -65,6 +74,7 @@ class App : Application() {
     companion object {
         const val CH_KEEP = "keepalive"
         const val CH_ALERT = "alerts"
+        const val CH_CALL = "call"
         fun alertId(sessionName: String) = 1000 + (sessionName.hashCode() and 0xFFFF)
     }
 }

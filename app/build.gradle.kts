@@ -16,6 +16,7 @@ android {
         versionName = "0.4.2"
         // Phones only; keeps the speech library out of the APK three more times.
         ndk { abiFilters += "arm64-v8a" }
+        manifestPlaceholders["appLabel"] = "Tmux Remote"
     }
 
     signingConfigs {
@@ -34,6 +35,12 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Try-out build of the voice branch: installs next to the released app.
+            applicationIdSuffix = ".voice"
+            versionNameSuffix = "-voice"
+            manifestPlaceholders["appLabel"] = "Tmux Voice"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
@@ -69,6 +76,8 @@ dependencies {
     // Offline speech recognition (models in assets/speech, see tools/fetch_speech_models.sh).
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
+    // Runs the packed voice for spoken replies (fetched by tools/fetch_speech_models.sh, not on Maven Central).
+    implementation(files("libs/sherpa-onnx-1.13.8.aar"))
 
     testImplementation("junit:junit:4.13.2")
 }
