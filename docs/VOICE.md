@@ -44,6 +44,14 @@ sends the message. The word only counts when it is the whole sentence; inside a 
 typed like any other word. While the phone reads a reply out, dictation ignores what it hears,
 so the microphone can stay on for a whole conversation.
 
+## A call with a session
+
+Menu, "Start a call". The microphone keeps listening and replies keep being
+spoken while the screen is off and the phone is in a pocket, like a phone call. Speak; after three
+seconds of silence what you said is sent by itself (or say "send" to send at once), and the reply is read out. Say "hang up" ("auflegen") on its own, tap "Hang up" in the
+notification, or tap the microphone key to end it. A notification is shown for as long as the
+call runs, and the call ends by itself when the terminal screen is closed.
+
 ## Limits
 
 - The language follows the dictation language (hold the microphone key). German, and any

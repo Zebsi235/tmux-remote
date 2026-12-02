@@ -76,12 +76,13 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
                 }
 
                 override fun onText(text: String) {
-                    if (isSendWord(text)) {
+                    val (words, send) = splitSend(text)
+                    if (words.isNotEmpty()) insert(words)
+                    if (send) {
                         Speaker.ack()
                         sendNow()
                         return
                     }
-                    insert(text)
                     if (listening) heard.text = "Listening…"
                 }
 

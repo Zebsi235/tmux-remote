@@ -35,6 +35,12 @@ class App : Application() {
                 description = "A watched session went quiet or rang the bell."
             }
         )
+        nm.createNotificationChannel(
+            NotificationChannel(CH_CALL, "Voice call", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Shown while a call with a session is running."
+                setShowBadge(false)
+            }
+        )
         val ui = Handler(Looper.getMainLooper())
         TmuxLink.keepAliveHook = { on -> ui.post { KeepAliveService.set(this, on) } }
         TmuxLink.busyHook = { busy -> ui.post { KeepAliveService.hold(busy) } }
@@ -68,6 +74,7 @@ class App : Application() {
     companion object {
         const val CH_KEEP = "keepalive"
         const val CH_ALERT = "alerts"
+        const val CH_CALL = "call"
         fun alertId(sessionName: String) = 1000 + (sessionName.hashCode() and 0xFFFF)
     }
 }

@@ -15,15 +15,31 @@ import org.vosk.android.SpeechStreamService
 
 private val SEND_WORDS = setOf("send", "enter", "senden", "abschicken", "absenden")
 
+// What the recogniser often makes of "send" said on its own. Only taken when nothing else was said.
+private val SEND_MISHEARD = setOf("sent", "sen", "sand", "sends")
+
 /**
- * True when a dictated sentence is nothing but the spoken command to send ("send", "enter",
- * "senden", "abschicken"), said on its own after a short pause. Inside a sentence the same
- * words are ordinary text.
+ * Splits a dictated sentence into its text and whether it asks to send. "send" ("enter",
+ * "senden", "abschicken") counts when it is the whole sentence or its last word: people say it
+ * right after the message, without the pause that would make it a sentence of its own. A
+ * sentence that is only send words, even misheard ones ("send sen sent"), is a plain send.
  */
-fun isSendWord(sentence: String): Boolean {
-    val words = sentence.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
-    return words.size in 1..2 && words.all { it in SEND_WORDS }
+fun splitSend(sentence: String): Pair<String, Boolean> {
+    val words = sentence.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (words.isEmpty()) return "" to false
+    val low = words.map { it.lowercase() }
+    if (low.any { it in SEND_WORDS } && low.all { it in SEND_WORDS || it in SEND_MISHEARD }) return "" to true
+    if (low.size <= 2 && low.all { it in SEND_WORDS || it in SEND_MISHEARD }) return "" to true
+    var end = words.size
+    while (end > 0 && low[end - 1] in SEND_WORDS) end--
+    return words.subList(0, end).joinToString(" ") to (end < words.size)
 }
+
+private val HANG_UP = setOf("hang up", "hangup", "end call", "auflegen", "anruf beenden")
+
+/** True when a dictated sentence is nothing but the spoken command to end a call. */
+fun isHangUpWord(sentence: String): Boolean =
+    sentence.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ") in HANG_UP
 
 /**
  * Speech to text on the phone itself (Vosk). The German and English models ship inside the APK
