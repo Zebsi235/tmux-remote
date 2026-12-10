@@ -48,7 +48,9 @@ so the microphone can stay on for a whole conversation.
 
 Menu, "Start a call". The microphone keeps listening and replies keep being
 spoken while the screen is off and the phone is in a pocket, like a phone call. Speak; after three
-seconds of silence what you said is sent by itself (or say "send" to send at once), and the reply is read out. Say "hang up" ("auflegen") on its own, tap "Hang up" in the
+seconds of silence what you said is sent by itself (or say "send" to send at once), and the reply is read out. You can talk while a reply is
+being read out: the reading stops and you are heard (most reliable with a headset). Say "scratch
+that" ("abbrechen") to throw away what you said before it is sent. Say "hang up" ("auflegen") on its own, tap "Hang up" in the
 notification, or tap the microphone key to end it. A notification is shown for as long as the
 call runs, and the call ends by itself when the terminal screen is closed.
 
@@ -61,5 +63,5 @@ call runs, and the call ends by itself when the terminal screen is closed.
   sherpa-onnx): build with `TMUXREMOTE_VOICE=en_US-ryan-medium tools/fetch_speech_models.sh`
   first. It makes the APK about 80 MB bigger. The published builds carry no voice, because the
   good Piper voices are trained on data that is not free for every use (ryan: CC BY-NC-SA 4.0).
-- It speaks while the app is open, or in the background for a session with "Notify when quiet".
+- It keeps speaking after you leave the app: while "Speak replies" is on the app stays connected in the background (a notification with "Disconnect" shows it). With the screen off it stays awake for half an hour after you left, then only speaks when the phone wakes; for longer, use a call.
 - If a reply has no 🔊 line, its first two sentences are spoken.

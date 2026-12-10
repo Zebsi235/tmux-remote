@@ -27,4 +27,12 @@ class DictationTest {
         for (s in listOf("hang up", " Hang  up ", "auflegen", "end call")) assertTrue(s, isHangUpWord(s))
         for (s in listOf("", "hang", "do not hang up yet", "soll ich auflegen")) assertFalse(s, isHangUpWord(s))
     }
+
+    @Test
+    fun cancelAndNoise() {
+        for (s in listOf("scratch that", "cancel", " Never  mind ", "abbrechen")) assertTrue(s, isCancelWord(s))
+        for (s in listOf("", "cancel the build", "do not scratch that")) assertFalse(s, isCancelWord(s))
+        for (s in listOf("but", "am", " the ", "und")) assertTrue(s, isNoise(s))
+        for (s in listOf("", "yes", "but why", "nein")) assertFalse(s, isNoise(s))
+    }
 }

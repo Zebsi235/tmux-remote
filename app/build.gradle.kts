@@ -12,8 +12,8 @@ android {
         applicationId = "com.zebsi.tmuxremote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.4.2"
+        versionCode = 11
+        versionName = "1.0.0-rc2"
         // Phones only; keeps the speech library out of the APK three more times.
         ndk { abiFilters += "arm64-v8a" }
         manifestPlaceholders["appLabel"] = "Tmux Remote"

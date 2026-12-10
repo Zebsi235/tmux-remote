@@ -65,20 +65,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
     private lateinit var callName: TextView
     private lateinit var callStatus: TextView
     private var dictating = false
-    private var calling = false
-    private var callTurnedSpeakOn = false
-
-    // In a call, what was said goes out by itself after this much silence; nobody says "send" in a talk.
-    private val autoSendMs = 3000L
-    private var unsent = false
-    private val autoSend = Runnable {
-        if (calling && dictating && unsent) {
-            unsent = false
-            session.write("\r")
-            Speaker.ack()
-            callStatus.text = "Sent. Waiting for the reply…"
-        }
-    }
+    private var callHidden = false
     private lateinit var session: TerminalSession
 
     private var opened = false
@@ -216,15 +203,17 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         }
         callPanel.addView(callStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         callPanel.addView(TextView(this).apply {
-            text = "A pause sends what you said. You can switch the screen off."
+            text = "A pause sends what you said. You can switch the screen off or leave the app."
             setTextColor(Look.dim)
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, 0, 0, dp(18))
         })
-        callPanel.addView(Look.button(this, "Hang up", Look.red, Color.WHITE) { endCall() },
+        callPanel.addView(Look.button(this, "Throw away what I just said", null, Look.text) { Call.cancelUnsent() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        callPanel.addView(Look.button(this, "Hang up", Look.red, Color.WHITE) { Call.end() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        callPanel.addView(Look.button(this, "Show the terminal", null, Look.text) { callPanel.visibility = View.GONE },
+        callPanel.addView(Look.button(this, "Show the terminal", null, Look.text) { callHidden = true; showCall() },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
         frame.addView(callPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         content.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -271,20 +260,34 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         TmuxLink.listener = this
         if (opened) TmuxLink.resume()
         onStatus(TmuxLink.currentStatus)
+        Call.screenVisible = true
+        Call.onChange = { showCall() }
+        showCall()
+    }
+
+    /** The call screen follows the call, which runs on its own (see [Call]). */
+    private fun showCall() {
+        if (!Call.on) callHidden = false
+        callPanel.visibility = if (Call.on && !callHidden) View.VISIBLE else View.GONE
+        callName.text = Call.name
+        callStatus.text = Call.status
     }
 
     override fun onStop() {
         super.onStop()
         started = false
-        // In a call the microphone and the link go on with the screen off.
-        if (calling) return
+        Call.screenVisible = false
+        Call.onChange = null
+        CrashLog.note("terminal screen left (call ${Call.on}, speak ${Store.speakReplies}, keep-alive ${TmuxLink.keepAlive})")
+        // A call goes on without this screen, and needs the link to stay busy.
+        if (Call.on) return
         stopDictation()
         if (opened) TmuxLink.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        endCall()
+        CrashLog.note("terminal screen closed (call ${Call.on})")
         if (TmuxLink.listener === this) TmuxLink.listener = null
     }
 
@@ -503,7 +506,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             menu.add("Paste").setOnMenuItemClickListener { paste(); true }
             menu.add("Write a message").setOnMenuItemClickListener { compose(); true }
             menu.add(if (Store.speakReplies) "Speak replies: on" else "Speak replies: off").setOnMenuItemClickListener { toggleSpeak(); true }
-            menu.add(if (calling) "Hang up" else "Start a call").setOnMenuItemClickListener { toggleCall(); true }
+            menu.add(if (Call.on) "Hang up" else "Start a call").setOnMenuItemClickListener { toggleCall(); true }
             menu.add("What the keys do").setOnMenuItemClickListener { showKeyHelp(); true }
             menu.add("New session").setOnMenuItemClickListener { newSessionDialog(); true }
             menu.add("New window").setOnMenuItemClickListener { TmuxLink.newWindow(); true }
@@ -574,6 +577,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
     }
 
     override fun compose() {
+        Call.end() // the message box has its own microphone
         stopDictation()
         composeBox.show()
     }
@@ -596,6 +600,10 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
      * is pressed when "send" is said on its own or as the last word, see [splitSend].
      */
     override fun dictate() {
+        if (Call.on) {
+            toast("In a call the microphone is already listening.")
+            return
+        }
         Speaker.stop()
         if (dictating) {
             stopDictation()
@@ -613,31 +621,17 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         Dictation.start(this, Store.speechLang, object : Dictation.Callback {
             override fun onPartial(text: String) {
                 if (dictating) heardBar.text = "🎤 " + text.ifEmpty { "Listening (${langName()})… tap 🎤 to stop" }
-                if (calling) callStatus.text = text.ifEmpty { if (Speaker.isSpeaking) "Speaking…" else if (unsent) "Sending in a moment…" else "Listening…" }
-                // Still talking: wait with sending.
-                if (text.isNotEmpty()) termView.removeCallbacks(autoSend)
             }
 
             override fun onText(text: String) {
-                // "send" said on its own presses Enter, so a message can go out without a tap.
-                if (calling && isHangUpWord(text)) {
-                    endCall()
-                    return
-                }
+                // A cough or a rustle comes out as one small word: not worth typing.
+                if (isNoise(text)) return
                 // "send" said on its own or at the end presses Enter, so a message can go out without a tap.
                 val (words, send) = splitSend(text)
-                termView.removeCallbacks(autoSend)
-                if (words.isNotEmpty()) {
-                    session.write("$words ")
-                    unsent = true
-                }
+                if (words.isNotEmpty()) session.write("$words ")
                 if (send) {
-                    unsent = false
                     session.write("\r")
                     Speaker.ack()
-                    if (calling) callStatus.text = "Sent. Waiting for the reply…"
-                } else if (calling && unsent) {
-                    termView.postDelayed(autoSend, autoSendMs)
                 }
                 if (dictating) heardBar.text = "🎤 Listening (${langName()})… tap 🎤 to stop"
             }
@@ -655,9 +649,6 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         Dictation.stop()
         extraKeys.setMic(false)
         heardBar.visibility = View.GONE
-        termView.removeCallbacks(autoSend)
-        unsent = false
-        endCall()
     }
 
     /**
@@ -665,8 +656,8 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
      * and the phone in a pocket, until "hang up" is said or tapped.
      */
     private fun toggleCall() {
-        if (calling) {
-            endCall()
+        if (Call.on) {
+            Call.end()
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -674,43 +665,15 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             toast("Allow the microphone, then start the call again.")
             return
         }
-        if (!CallService.start(this, host.id, TmuxLink.state.current?.name ?: host.label)) {
+        // A call has its own microphone (it takes the phone's own voice out): end plain dictation first.
+        stopDictation()
+        Speaker.onProblem = { toast(it) }
+        if (!Call.start(this, host.id, TmuxLink.state.current?.name ?: host.label)) {
             toast("Android did not let the call start.")
             return
         }
-        calling = true
-        CallService.onHangUp = { endCall() }
-        callName.text = TmuxLink.state.current?.name ?: host.label
-        callStatus.text = "Listening…"
-        callPanel.visibility = View.VISIBLE
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(termView.windowToken, 0)
-        callTurnedSpeakOn = !Store.speakReplies
-        if (callTurnedSpeakOn) {
-            Store.speakReplies = true
-            TmuxLink.speakingChanged(true)
-        }
-        Speaker.onProblem = { toast(it) }
-        if (!dictating) dictate()
-        Speaker.say(
-            if (Store.speechLang == "de") "Anruf läuft. Nach einer kurzen Pause wird gesendet. Sag auflegen zum Beenden."
-            else "Call started. Just talk, a short pause sends it. Say hang up to end."
-        )
-        toast("Call running. You can switch the screen off.")
-    }
-
-    private fun endCall() {
-        if (!calling) return
-        calling = false
-        callPanel.visibility = View.GONE
-        CallService.stop(this)
-        stopDictation()
-        Speaker.stop()
-        Speaker.ack()
-        if (callTurnedSpeakOn) {
-            Store.speakReplies = false
-            TmuxLink.speakingChanged(false)
-        }
-        if (!started && opened) TmuxLink.pause()
+        toast("Call running. You can switch the screen off or leave the app.")
     }
 
     override fun nextDictationLanguage() {

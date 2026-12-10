@@ -114,12 +114,15 @@ object TmuxLink {
     @Volatile private var sayOffset = -1L
 
     init {
-        // Foreground: every 2.5 s. Background with watched sessions: every 5 s.
-        ctl.scheduleWithFixedDelay({ if (active || (keepAlive && tick++ % 2 == 0)) pollOnce() }, 1000, 2500, TimeUnit.MILLISECONDS)
+        // Foreground, or reading replies out: every 2.5 s. Background with watched sessions only: every 5 s.
+        ctl.scheduleWithFixedDelay({ if (active || (keepAlive && (Store.speakReplies || tick++ % 2 == 0))) pollOnce() }, 1000, 2500, TimeUnit.MILLISECONDS)
     }
 
-    /** Sessions are watched: the link stays up and polls while the app is in the background. */
-    val keepAlive: Boolean get() = host?.watched?.isNotEmpty() == true
+    /**
+     * Sessions are watched, or replies are read out: the link stays up and polls while the app
+     * is in the background, so a reply is still heard after leaving the app.
+     */
+    val keepAlive: Boolean get() = host?.let { it.watched.isNotEmpty() || Store.speakReplies } == true
     private val wantLink: Boolean get() = active || keepAlive
     val isForeground: Boolean get() = active
 
@@ -467,6 +470,12 @@ object TmuxLink {
         ui.post { listener?.onEnded(reason, message) }
     }
 
+    /** Type [text] into the terminal, as the keyboard would. */
+    fun type(text: String) {
+        val b = text.toByteArray()
+        transport.write(b, 0, b.size)
+    }
+
     private val transport = object : TerminalSession.Transport {
         override fun write(data: ByteArray, offset: Int, count: Int) {
             val copy = data.copyOfRange(offset, offset + count)
@@ -552,9 +561,14 @@ object TmuxLink {
             }
             val alerts = tracker.update(st, if (active) st.currentId else null)
             host?.let { h ->
+                // Reading replies out: stay awake for half an hour after the app left the screen, so a
+                // reply that takes a while is still heard with the screen off. Not for ever, for the battery.
+                val awaited = Store.speakReplies && stoppedAt != 0L && SystemClock.elapsedRealtime() - stoppedAt < 30 * 60 * 1000L
                 if (h.watched.isNotEmpty()) {
                     for (a in alerts) if (a.sessionName in h.watched) alertSink?.invoke(h, a)
-                    busyHook?.invoke(tracker.pending(st.sessions.filter { it.name in h.watched }.map { it.id }))
+                    busyHook?.invoke(awaited || tracker.pending(st.sessions.filter { it.name in h.watched }.map { it.id }))
+                } else if (Store.speakReplies) {
+                    busyHook?.invoke(awaited)
                 }
             }
             ui.post { listener?.onState(st) }
@@ -575,6 +589,8 @@ object TmuxLink {
     /** "Speak replies" was switched. Starts at the end of the log, so nothing old is read out. */
     fun speakingChanged(on: Boolean) {
         sayOffset = -1L
+        keepAliveHook?.invoke(keepAlive)
+        if (!keepAlive) busyHook?.invoke(false)
         if (on) pollSoon() else if (hasTty) command(TmuxScripts.sayOff(tty))
     }
 

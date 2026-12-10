@@ -1,6 +1,12 @@
 package com.zebsi.tmuxremote
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
 import java.io.File
@@ -37,6 +43,21 @@ fun splitSend(sentence: String): Pair<String, Boolean> {
 
 private val HANG_UP = setOf("hang up", "hangup", "end call", "auflegen", "anruf beenden")
 
+private val CANCEL = setOf("scratch that", "cancel that", "cancel", "delete that", "never mind", "abbrechen", "lösch das", "vergiss das", "streich das")
+
+/** True when a dictated sentence is nothing but the spoken command to throw away what was said and not yet sent. */
+fun isCancelWord(sentence: String): Boolean =
+    sentence.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ") in CANCEL
+
+// What the recogniser makes of a cough, a rustle or a room's noise: one small word.
+private val NOISE = setOf("the", "but", "am", "a", "an", "huh", "hm", "hmm", "uh", "um", "oh", "ah", "and", "i", "it", "in", "he", "und", "ich", "äh", "ähm", "einen", "eine", "nun")
+
+/** True when a "sentence" is most likely noise and not something said: a single small word on its own. */
+fun isNoise(sentence: String): Boolean {
+    val words = sentence.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return words.size == 1 && words[0] in NOISE
+}
+
 /** True when a dictated sentence is nothing but the spoken command to end a call. */
 fun isHangUpWord(sentence: String): Boolean =
     sentence.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ") in HANG_UP
@@ -63,7 +84,57 @@ object Dictation {
     private var model: Model? = null
     private var modelLang = ""
     private var service: SpeechService? = null
+    private var mic: Mic? = null
     private var session = 0
+
+    /**
+     * The microphone of a call. Unlike the plain one it asks Android for the processing phones
+     * use in calls: what the loudspeaker plays is taken out of the recording, and steady noise
+     * is damped. That is what lets the user talk while a reply is being read out.
+     */
+    private class Mic(private val rec: Recognizer, private val listener: RecognitionListener) {
+        @Volatile private var run = true
+
+        @SuppressLint("MissingPermission")
+        fun start() {
+            thread(name = "call-mic") {
+                val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 3200) * 2)
+                if (ar.state != AudioRecord.STATE_INITIALIZED) {
+                    ar.release()
+                    rec.close()
+                    ui.post { listener.onError(Exception("The microphone could not be opened.")) }
+                    return@thread
+                }
+                val echo = runCatching { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(ar.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
+                val noise = runCatching { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(ar.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
+                try {
+                    ar.startRecording()
+                    val buf = ShortArray(1600)
+                    while (run) {
+                        val n = ar.read(buf, 0, buf.size)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        if (rec.acceptWaveForm(buf, n)) rec.result.let { ui.post { listener.onResult(it) } }
+                        else rec.partialResult.let { ui.post { listener.onPartialResult(it) } }
+                    }
+                    rec.finalResult.let { ui.post { listener.onFinalResult(it) } }
+                } catch (e: Exception) {
+                    ui.post { listener.onError(e) }
+                } finally {
+                    runCatching { ar.stop() }
+                    ar.release()
+                    runCatching { echo?.release() }
+                    runCatching { noise?.release() }
+                    rec.close()
+                }
+            }
+        }
+
+        fun stop() {
+            run = false
+        }
+    }
 
     /** Copy assets/speech/<lang> to files/speech/<lang> once per model version. Also used for the voice. */
     fun unpack(ctx: Context, lang: String): File {
@@ -105,7 +176,7 @@ object Dictation {
     }
 
     /** Start listening on the microphone. [onReady] runs when the model is loaded (first time: a few seconds). */
-    fun start(ctx: Context, lang: String, cb: Callback, onReady: () -> Unit) {
+    fun start(ctx: Context, lang: String, cb: Callback, call: Boolean = false, onReady: () -> Unit) {
         stop()
         val mine = ++session
         val app = ctx.applicationContext
@@ -118,22 +189,29 @@ object Dictation {
                         return@post
                     }
                     try {
-                        val svc = SpeechService(rec, 16000f)
-                        service = svc
-                        svc.startListening(object : RecognitionListener {
+                        val listener = object : RecognitionListener {
                             // The microphone also hears the phone reading a reply out. A sentence
                             // that overlaps with that is the phone's own voice and is dropped.
                             var echo = false
 
                             private fun own(): Boolean {
-                                val was = echo || Speaker.isSpeaking
+                                val was = echo
                                 echo = false
                                 return was
                             }
 
                             override fun onPartialResult(hypothesis: String?) {
-                                if (Speaker.isSpeaking) echo = true
-                                if (mine == session) cb.onPartial(if (echo) "" else text(hypothesis, "partial"))
+                                val heard = text(hypothesis, "partial")
+                                if (Speaker.isSpeaking) {
+                                    // In a call the user may talk over a reply: that ends the reading and is taken as said.
+                                    if (call && Speaker.interruptedBy(heard)) {
+                                        Speaker.stop()
+                                        echo = false
+                                    } else {
+                                        echo = true
+                                    }
+                                }
+                                if (mine == session) cb.onPartial(if (echo) "" else heard)
                             }
 
                             override fun onResult(hypothesis: String?) {
@@ -151,7 +229,14 @@ object Dictation {
                             }
 
                             override fun onTimeout() {}
-                        })
+                        }
+                        if (call) {
+                            mic = Mic(rec, listener).also { it.start() }
+                        } else {
+                            val svc = SpeechService(rec, 16000f)
+                            service = svc
+                            svc.startListening(listener)
+                        }
                         onReady()
                     } catch (e: Exception) {
                         cb.onError(e.message ?: "The microphone could not be opened.")
@@ -166,6 +251,8 @@ object Dictation {
     /** Stop listening; the words of the running sentence still arrive through onText. */
     fun stop() {
         session++
+        mic?.stop()
+        mic = null
         val svc = service ?: return
         service = null
         runCatching { svc.stop() }

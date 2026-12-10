@@ -2,6 +2,7 @@ package com.zebsi.tmuxremote
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
@@ -58,6 +59,33 @@ object Speaker {
 
     val isSpeaking: Boolean get() = pending.get() > 0 || tts?.isSpeaking == true
 
+    // The words being read out, to tell the phone's own voice in the microphone from the user's.
+    @Volatile private var spoken: Set<String> = emptySet()
+
+    private fun words(text: String) = text.lowercase().split(Regex("[^\\p{L}\\p{N}']+")).filter { it.isNotEmpty() }
+
+    /**
+     * True when what the microphone hears while a reply is read out is the user talking over it.
+     * With a headset the microphone does not hear the reply, so any word is the user. On the
+     * loudspeaker some of the reply can still leak in: then it takes words the reply does not hold.
+     */
+    fun interruptedBy(heard: String): Boolean {
+        val w = words(heard)
+        if (w.isEmpty()) return false
+        if (onHeadset()) return true
+        val foreign = w.count { it !in spoken }
+        return foreign >= 2 && foreign * 2 >= w.size
+    }
+
+    private fun onHeadset(): Boolean {
+        val am = appContext?.getSystemService(AudioManager::class.java) ?: return false
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+        }
+    }
+
     private fun packed(ctx: Context): Boolean =
         hasVoice ?: (!ctx.assets.list("speech/$VOICE").isNullOrEmpty()).also { hasVoice = it }
 
@@ -65,6 +93,7 @@ object Speaker {
     fun say(text: String, done: ((Long) -> Unit)? = null) {
         if (text.isBlank()) return
         val ctx = appContext ?: return
+        spoken = (if (isSpeaking) spoken else emptySet()) + words(text)
         if (Store.speechLang == "en" && !voiceBroken && packed(ctx)) {
             val mine = epoch
             pending.incrementAndGet()

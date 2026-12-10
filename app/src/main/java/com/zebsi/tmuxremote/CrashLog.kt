@@ -43,14 +43,36 @@ object CrashLog {
             }
             Store.exitSeen = newest
         }
+        note("app process started")
+    }
+
+    /** One line for the diary of what the app did (try-out builds only), sent to the host with the crash notes. */
+    @Synchronized
+    fun note(what: String) {
+        val d = dir ?: return
+        runCatching {
+            val f = File(d, "events.txt")
+            if (f.length() > 200_000) f.delete()
+            f.appendText("${java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US).format(java.util.Date())} $what\n")
+        }
+    }
+
+    @Synchronized
+    private fun sealDiary() {
+        val d = dir ?: return
+        val f = File(d, "events.txt")
+        if (f.length() > 0) f.renameTo(File(d, "events-${System.currentTimeMillis()}.txt"))
     }
 
     /** Link thread: send the notes in pieces. [run] runs a command on the host and tells whether it worked. */
     fun upload(run: (String) -> Boolean) {
+        sealDiary()
         val files = dir?.listFiles()?.sortedBy { it.name } ?: return
         for (f in files) {
-            val to = "\"\$HOME/.cache/tmuxremote/crash/${f.name}\""
-            if (!run("mkdir -p \"\$HOME/.cache/tmuxremote/crash\" && : > $to")) return
+            // The diary is kept as one growing file on the host; every other note is a file of its own.
+            val diary = f.name.startsWith("events-")
+            val to = "\"\$HOME/.cache/tmuxremote/crash/${if (diary) "events.txt" else f.name}\""
+            if (!run("mkdir -p \"\$HOME/.cache/tmuxremote/crash\"" + if (diary) "" else " && : > $to")) return
             val bytes = f.readBytes()
             var at = 0
             while (at < bytes.size) {

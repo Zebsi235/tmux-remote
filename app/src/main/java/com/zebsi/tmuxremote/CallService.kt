@@ -15,7 +15,7 @@ import android.os.PowerManager
  * A "call" with the session on screen: the microphone keeps listening and replies keep being
  * spoken while the screen is off and the phone is in a pocket. This service is what lets Android
  * leave the microphone, the processor and the connection running; the talking itself is done by
- * the terminal screen that started it. It shows a notification with "Hang up" for as long as it runs.
+ * [Call]. It shows a notification with "Hang up" for as long as it runs.
  */
 class CallService : Service() {
     private var wake: PowerManager.WakeLock? = null
@@ -26,8 +26,8 @@ class CallService : Service() {
     @Suppress("DEPRECATION")
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_HANG_UP) {
-            val end = onHangUp
-            if (end != null) end() else stopSelf()
+            Call.end()
+            stopSelf()
             return START_NOT_STICKY
         }
         val open = PendingIntent.getActivity(
@@ -62,7 +62,13 @@ class CallService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        CrashLog.note("call service: app swiped away, call goes on")
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        CrashLog.note("call service ended")
         runCatching { if (wake?.isHeld == true) wake?.release() }
         runCatching { if (wifi?.isHeld == true) wifi?.release() }
         super.onDestroy()
@@ -72,19 +78,16 @@ class CallService : Service() {
         private const val ACTION_HANG_UP = "com.zebsi.tmuxremote.HANG_UP"
         private const val NOTE_ID = 2
 
-        /** Set by the screen that runs the call; called on the main thread when "Hang up" is tapped. */
-        var onHangUp: (() -> Unit)? = null
-
         /** Must be called while the app is on screen (Android rule for the microphone). False when Android refuses. */
         fun start(ctx: Context, hostId: String, title: String): Boolean = try {
             ctx.startForegroundService(Intent(ctx, CallService::class.java).putExtra("host", hostId).putExtra("title", title))
             true
         } catch (e: Exception) {
+            CrashLog.note("call service refused: $e")
             false
         }
 
         fun stop(ctx: Context) {
-            onHangUp = null
             ctx.stopService(Intent(ctx, CallService::class.java))
         }
     }

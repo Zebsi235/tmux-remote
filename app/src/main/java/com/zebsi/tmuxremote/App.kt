@@ -46,7 +46,12 @@ class App : Application() {
         TmuxLink.busyHook = { busy -> ui.post { KeepAliveService.hold(busy) } }
         TmuxLink.alertSink = { host, alert -> ui.post { postAlert(host, alert) } }
         Speaker.init(this)
-        TmuxLink.speakSink = { text -> ui.post { Speaker.say(text) } }
+        TmuxLink.speakSink = { text ->
+            ui.post {
+                CrashLog.note("speak (screen ${if (Call.screenVisible) "visible" else "away"}, call ${Call.on}): ${text.take(30)}")
+                Speaker.say(text)
+            }
+        }
     }
 
     private fun postAlert(host: Host, alert: Alert) {
@@ -103,8 +108,8 @@ class KeepAliveService : Service() {
         )
         val n = Notification.Builder(this, App.CH_KEEP)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Watching tmux sessions")
-            .setContentText("Stays connected to tell you when a watched session goes quiet.")
+            .setContentTitle("Connected to your sessions")
+            .setContentText("Reads replies out and tells you when a watched session goes quiet.")
             .setOngoing(true)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Disconnect", stop).build())
@@ -112,11 +117,18 @@ class KeepAliveService : Service() {
         if (Build.VERSION.SDK_INT >= 34) startForeground(NOTE_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(NOTE_ID, n)
         running = this
+        CrashLog.note("keep-alive service started")
         return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        CrashLog.note("keep-alive service: app swiped away")
+        super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         if (running === this) running = null
+        CrashLog.note("keep-alive service ended")
         hold(false)
         super.onDestroy()
     }
@@ -138,6 +150,7 @@ class KeepAliveService : Service() {
                 try {
                     ctx.startForegroundService(i)
                 } catch (e: Exception) {
+                    CrashLog.note("keep-alive service refused: $e")
                     wanted = false
                 }
             } else {
