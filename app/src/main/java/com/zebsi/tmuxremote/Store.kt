@@ -139,6 +139,11 @@ object Store {
         get() = prefs.getBoolean("halfDuplex", true)
         set(v) = prefs.edit().putBoolean("halfDuplex", v).apply()
 
+    /** In a call, a soft tick when the microphone counts again after a reply. */
+    var listenTick: Boolean
+        get() = prefs.getBoolean("listenTick", true)
+        set(v) = prefs.edit().putBoolean("listenTick", v).apply()
+
     /** Dictation language: "de" or "en". */
     var speechLang: String
         get() = prefs.getString("speechLang", null) ?: if (java.util.Locale.getDefault().language == "de") "de" else "en"

@@ -518,6 +518,10 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
                 toast(if (Store.halfDuplex) "In a call the microphone ignores everything while a reply plays." else "In a call you can talk over a reply to stop it.")
                 true
             }
+            if (Store.halfDuplex) menu.add(if (Store.listenTick) "Tick when listening again: on" else "Tick when listening again: off").setOnMenuItemClickListener {
+                Store.listenTick = !Store.listenTick
+                true
+            }
             menu.add(if (Call.on) "Hang up" else "Start a call").setOnMenuItemClickListener { toggleCall(); true }
             menu.add("What the keys do").setOnMenuItemClickListener { showKeyHelp(); true }
             menu.add("New session").setOnMenuItemClickListener { newSessionDialog(); true }

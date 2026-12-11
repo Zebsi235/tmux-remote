@@ -76,6 +76,9 @@ object Dictation {
         /** A finished sentence. */
         fun onText(text: String)
         fun onError(message: String)
+
+        /** In a call with "Don't listen while speaking": a reply is over and the microphone counts again. */
+        fun onListening() {}
     }
 
     val LANGUAGES = listOf("de", "en")
@@ -92,7 +95,7 @@ object Dictation {
      * use in calls: what the loudspeaker plays is taken out of the recording, and steady noise
      * is damped. That is what lets the user talk while a reply is being read out.
      */
-    private class Mic(private val rec: Recognizer, private val listener: RecognitionListener) {
+    private class Mic(private val rec: Recognizer, private val listener: RecognitionListener, private val onOpen: () -> Unit) {
         @Volatile private var run = true
 
         @SuppressLint("MissingPermission")
@@ -111,10 +114,20 @@ object Dictation {
                 try {
                     ar.startRecording()
                     val buf = ShortArray(1600)
+                    var deaf = false
                     while (run) {
                         val n = ar.read(buf, 0, buf.size)
                         if (n < 0) break
                         if (n == 0) continue
+                        // "Don't listen while speaking": when a reply is over, what the recogniser
+                        // heard of it is thrown away, so the user's next words start a clean sentence
+                        // at once instead of being glued to (and dropped with) the reply's echo.
+                        val now = Store.halfDuplex && Speaker.recentlySpoke
+                        if (deaf && !now) {
+                            rec.reset()
+                            ui.post { listener.onPartialResult(REOPENED); onOpen() }
+                        }
+                        deaf = now
                         if (rec.acceptWaveForm(buf, n)) rec.result.let { ui.post { listener.onResult(it) } }
                         else rec.partialResult.let { ui.post { listener.onPartialResult(it) } }
                     }
@@ -169,6 +182,9 @@ object Dictation {
         return m
     }
 
+    /** Sent by the call microphone to its listener when it listens again after a reply. */
+    private const val REOPENED = "{\"reopened\":true}"
+
     /** Below this mean word confidence a sentence in a call is taken for noise or music. */
     private const val MIN_CONFIDENCE = 0.55
 
@@ -216,6 +232,13 @@ object Dictation {
                             }
 
                             override fun onPartialResult(hypothesis: String?) {
+                                if (hypothesis == REOPENED) {
+                                    // The recogniser was reset after a reply: a new sentence starts clean.
+                                    echo = false
+                                    barged = false
+                                    if (mine == session) cb.onPartial("")
+                                    return
+                                }
                                 val heard = text(hypothesis, "partial")
                                 if (Speaker.recentlySpoke && !barged) {
                                     // In a call the user may talk over a reply (when "Don't listen while
@@ -271,7 +294,7 @@ object Dictation {
                             override fun onTimeout() {}
                         }
                         if (call) {
-                            mic = Mic(rec, listener).also { it.start() }
+                            mic = Mic(rec, listener) { if (mine == session) cb.onListening() }.also { it.start() }
                         } else {
                             val svc = SpeechService(rec, 16000f)
                             service = svc

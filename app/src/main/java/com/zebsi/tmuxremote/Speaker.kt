@@ -113,11 +113,10 @@ object Speaker {
     @Volatile private var lastSound = 0L
 
     /**
-     * True while a reply is read out and for a tail after it: 1.5 s, or 3 s over Bluetooth, where
-     * the car or earbuds still play it after the phone is done (and the recogniser still has to
-     * finish the sentence it heard).
+     * True while a reply is read out and for a short tail after it was heard: 0.5 s, or 0.9 s over
+     * Bluetooth, where the car or earbuds may play it a little later than the phone can tell.
      */
-    val recentlySpoke: Boolean get() = isSpeaking || SystemClock.elapsedRealtime() - lastSound < (if (onBluetooth()) 3000 else 1500)
+    val recentlySpoke: Boolean get() = isSpeaking || SystemClock.elapsedRealtime() - lastSound < (if (onBluetooth()) 900 else 500)
 
     /**
      * True when a sentence the microphone took is most likely the reply itself coming back
@@ -256,9 +255,20 @@ object Speaker {
                 }
             }
             engine.generateWithCallback(text, 0, 1.0f, play)
-            // The last second is still in the buffer: wait until it is out.
+            // The last second is still in the buffer: wait until it has really been heard. The
+            // timestamp says which frame leaves the speaker when, Bluetooth delay included where
+            // the phone knows it; the play head (frames handed to the hardware) is the fallback.
             val end = SystemClock.elapsedRealtime() + frames * 1000L / rate + 2000
-            while (mine == epoch && out.playbackHeadPosition < frames && SystemClock.elapsedRealtime() < end) Thread.sleep(40)
+            val ts = android.media.AudioTimestamp()
+            while (mine == epoch && SystemClock.elapsedRealtime() < end) {
+                val heard = if (out.getTimestamp(ts)) {
+                    ts.framePosition + (System.nanoTime() - ts.nanoTime) * rate / 1_000_000_000L
+                } else {
+                    out.playbackHeadPosition.toLong()
+                }
+                if (heard >= frames) break
+                Thread.sleep(20)
+            }
         } finally {
             track = null
             runCatching { out.stop() }
@@ -314,6 +324,15 @@ object Speaker {
             val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
             tone.startTone(ToneGenerator.TONE_PROP_ACK, 150)
             ui.postDelayed({ tone.release() }, 600)
+        }
+    }
+
+    /** A soft tick: "I am listening again". */
+    fun tick() {
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 35)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 40)
+            ui.postDelayed({ tone.release() }, 300)
         }
     }
 

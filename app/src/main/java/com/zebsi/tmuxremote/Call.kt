@@ -79,8 +79,7 @@ object Call {
         unsent = false
         unsentWords = 0
         Dictation.stop()
-        Speaker.stop()
-        Speaker.ack()
+        Speaker.stop() // no tone: hanging up needs no "sent" sound
         app?.let { CallService.stop(it) }
         if (turnedSpeakOn) {
             Store.speakReplies = false
@@ -148,6 +147,10 @@ object Call {
                 ui.postDelayed(autoSend, if (unsentWords < 3) SEND_AFTER_MS + 2000 else SEND_AFTER_MS)
                 status = "Sending in a moment…"
             }
+        }
+
+        override fun onListening() {
+            if (on && Store.listenTick) Speaker.tick()
         }
 
         override fun onError(message: String) {
