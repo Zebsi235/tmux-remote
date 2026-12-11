@@ -134,6 +134,11 @@ object Store {
         get() = prefs.getBoolean("duckMusic", false)
         set(v) = prefs.edit().putBoolean("duckMusic", v).apply()
 
+    /** In a call, ignore the microphone while a reply plays (and a moment after). Off: talk over it. */
+    var halfDuplex: Boolean
+        get() = prefs.getBoolean("halfDuplex", true)
+        set(v) = prefs.edit().putBoolean("halfDuplex", v).apply()
+
     /** Dictation language: "de" or "en". */
     var speechLang: String
         get() = prefs.getString("speechLang", null) ?: if (java.util.Locale.getDefault().language == "de") "de" else "en"

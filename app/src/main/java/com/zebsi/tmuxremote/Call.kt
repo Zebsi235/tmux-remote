@@ -38,7 +38,13 @@ object Call {
     /** Set by the terminal screen while it is visible. */
     var screenVisible = false
 
-    private val autoSend = Runnable { if (on && unsent) send() }
+    // Never send while a reply is still sounding: wait until it is over and try again.
+    private val autoSend: Runnable = object : Runnable {
+        override fun run() {
+            if (!on || !unsent) return
+            if (Speaker.recentlySpoke) ui.postDelayed(this, 1000) else send()
+        }
+    }
 
     /** Must be called while the app is on screen (Android rule for the microphone). False when Android refuses. */
     fun start(ctx: Context, hostId: String, title: String): Boolean {

@@ -169,6 +169,18 @@ object Dictation {
         return m
     }
 
+    /** Below this mean word confidence a sentence in a call is taken for noise or music. */
+    private const val MIN_CONFIDENCE = 0.55
+
+    /** Mean word confidence of a result (1 when the recogniser gave none). */
+    private fun confidence(json: String?): Double = try {
+        val words = JSONObject(json ?: "{}").optJSONArray("result")
+        if (words == null || words.length() == 0) 1.0
+        else (0 until words.length()).sumOf { words.getJSONObject(it).optDouble("conf", 1.0) } / words.length()
+    } catch (e: Exception) {
+        1.0
+    }
+
     private fun text(json: String?, key: String): String = try {
         JSONObject(json ?: "{}").optString(key).trim()
     } catch (e: Exception) {
@@ -183,6 +195,7 @@ object Dictation {
         thread(name = "speech-load") {
             try {
                 val rec = Recognizer(load(app, lang), 16000f)
+                if (call) rec.setWords(true) // word confidences, see confidence()
                 ui.post {
                     if (mine != session) {
                         rec.close()
@@ -193,6 +206,8 @@ object Dictation {
                             // The microphone also hears the phone reading a reply out. A sentence
                             // that overlaps with that is the phone's own voice and is dropped.
                             var echo = false
+                            // This sentence is the user talking over a reply (barge-in): it is kept.
+                            var barged = false
 
                             private fun own(): Boolean {
                                 val was = echo
@@ -202,11 +217,13 @@ object Dictation {
 
                             override fun onPartialResult(hypothesis: String?) {
                                 val heard = text(hypothesis, "partial")
-                                if (Speaker.recentlySpoke) {
-                                    // In a call the user may talk over a reply: that ends the reading and is taken as said.
+                                if (Speaker.recentlySpoke && !barged) {
+                                    // In a call the user may talk over a reply (when "Don't listen while
+                                    // speaking" is off): that ends the reading and is taken as said.
                                     if (call && Speaker.interruptedBy(heard)) {
                                         Speaker.stop()
                                         echo = false
+                                        barged = true
                                     } else {
                                         echo = true
                                     }
@@ -216,12 +233,35 @@ object Dictation {
 
                             override fun onResult(hypothesis: String?) {
                                 val t = text(hypothesis, "text")
-                                if (!own() && mine == session && t.isNotEmpty() && !Speaker.soundsLikeOwn(t)) cb.onText(t)
+                                if (mine == session && t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
                             }
 
                             override fun onFinalResult(hypothesis: String?) {
                                 val t = text(hypothesis, "text")
-                                if (!own() && t.isNotEmpty() && !Speaker.soundsLikeOwn(t)) cb.onText(t)
+                                if (t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
+                            }
+
+                            /**
+                             * A finished sentence is dropped when the phone's voice was heard in it,
+                             * when it ends while a reply still sounds (or just did), when its words
+                             * are the reply's own, and in a call when the recogniser itself is
+                             * unsure of it: music and road noise come out as long strings of
+                             * words it has little confidence in.
+                             */
+                            private fun keep(t: String, json: String?): Boolean {
+                                val wasBarge = barged
+                                barged = false
+                                val wasEcho = own()
+                                val why = when {
+                                    wasBarge && !wasEcho -> return true
+                                    wasEcho -> "heard while speaking"
+                                    Speaker.recentlySpoke -> "right after speaking"
+                                    Speaker.soundsLikeOwn(t) -> "the reply's own words"
+                                    call && confidence(json) < MIN_CONFIDENCE -> "unsure (%.2f)".format(confidence(json))
+                                    else -> return true
+                                }
+                                if (call) CrashLog.note("call dropped ${t.split(' ').size} words: $why")
+                                return false
                             }
 
                             override fun onError(exception: Exception?) {

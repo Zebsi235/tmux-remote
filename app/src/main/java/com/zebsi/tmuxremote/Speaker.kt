@@ -112,8 +112,12 @@ object Speaker {
     // (car speakers, Bluetooth delay, the recogniser finishing a sentence).
     @Volatile private var lastSound = 0L
 
-    /** True while a reply is read out and for a short tail after it. */
-    val recentlySpoke: Boolean get() = isSpeaking || SystemClock.elapsedRealtime() - lastSound < 1500
+    /**
+     * True while a reply is read out and for a tail after it: 1.5 s, or 3 s over Bluetooth, where
+     * the car or earbuds still play it after the phone is done (and the recogniser still has to
+     * finish the sentence it heard).
+     */
+    val recentlySpoke: Boolean get() = isSpeaking || SystemClock.elapsedRealtime() - lastSound < (if (onBluetooth()) 3000 else 1500)
 
     /**
      * True when a sentence the microphone took is most likely the reply itself coming back
@@ -144,15 +148,28 @@ object Speaker {
 
     /**
      * True when what the microphone hears while a reply is read out is the user talking over it.
-     * With a wired headset the microphone does not hear the reply, so any word is the user. On the
-     * loudspeaker some of the reply can still leak in: then it takes words the reply does not hold.
+     * Never when "Don't listen while speaking" is on ([Store.halfDuplex], the default): then
+     * nothing heard during a reply counts, so the reply cannot come back as a message (in a car
+     * the recogniser mishears it as other words). The buttons still work while it speaks.
+     * Otherwise: with a wired headset the microphone does not hear the reply, so any word is the
+     * user; on a loudspeaker or Bluetooth it takes words the reply does not hold.
      */
     fun interruptedBy(heard: String): Boolean {
+        if (Store.halfDuplex) return false
         val w = words(heard)
         if (w.isEmpty()) return false
         if (onHeadset()) return true
         val foreign = w.count { it !in spoken }
         return foreign >= 2 && foreign * 2 >= w.size
+    }
+
+    /** Sound goes out over Bluetooth: it leaves the car's speakers a good while after we wrote it. */
+    private fun onBluetooth(): Boolean {
+        val am = appContext?.getSystemService(AudioManager::class.java) ?: return false
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                (android.os.Build.VERSION.SDK_INT >= 31 && (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+        }
     }
 
     private fun onHeadset(): Boolean {
