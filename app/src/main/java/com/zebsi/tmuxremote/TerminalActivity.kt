@@ -34,6 +34,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.GravityCompat
@@ -506,6 +507,12 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             menu.add("Paste").setOnMenuItemClickListener { paste(); true }
             menu.add("Write a message").setOnMenuItemClickListener { compose(); true }
             menu.add(if (Store.speakReplies) "Speak replies: on" else "Speak replies: off").setOnMenuItemClickListener { toggleSpeak(); true }
+            menu.add("Voice volume: ${Store.voiceLevel}%").setOnMenuItemClickListener { voiceVolumeDialog(); true }
+            menu.add(if (Store.duckMusic) "Music down while speaking: on" else "Music down while speaking: off").setOnMenuItemClickListener {
+                Store.duckMusic = !Store.duckMusic
+                toast(if (Store.duckMusic) "Music is turned down while a reply is read out." else "Replies play over the music.")
+                true
+            }
             menu.add(if (Call.on) "Hang up" else "Start a call").setOnMenuItemClickListener { toggleCall(); true }
             menu.add("What the keys do").setOnMenuItemClickListener { showKeyHelp(); true }
             menu.add("New session").setOnMenuItemClickListener { newSessionDialog(); true }
@@ -591,6 +598,36 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         else Speaker.stop()
         TmuxLink.speakingChanged(on)
         toast(if (on) "Speaking replies of the session on screen, in ${langName()}. The host needs the voice hook." else "Speaking is off.")
+    }
+
+    /** Menu: how loud replies are against music. Letting go of the slider plays a sample. */
+    private fun voiceVolumeDialog() {
+        val label = TextView(this).apply { text = "${Store.voiceLevel}%"; textSize = 18f }
+        val bar = SeekBar(this).apply {
+            max = 275
+            progress = Store.voiceLevel - 25
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, user: Boolean) { label.text = "${p + 25}%" }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {
+                    Store.voiceLevel = progress + 25
+                    Speaker.stop()
+                    Speaker.say(if (Store.speechLang == "de") "So laut klingen die Antworten." else "This is how loud replies sound.")
+                }
+            })
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(label)
+            addView(bar)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Voice volume")
+            .setMessage("How loud replies are against music. 100% is the normal level; above it the voice is made denser, so it stays clear without crackling. The phone's media volume still sets both together.")
+            .setView(box)
+            .setPositiveButton("Done", null)
+            .show()
     }
 
     private fun langName() = if (Store.speechLang == "de") "Deutsch" else "English"

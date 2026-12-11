@@ -202,7 +202,7 @@ object Dictation {
 
                             override fun onPartialResult(hypothesis: String?) {
                                 val heard = text(hypothesis, "partial")
-                                if (Speaker.isSpeaking) {
+                                if (Speaker.recentlySpoke) {
                                     // In a call the user may talk over a reply: that ends the reading and is taken as said.
                                     if (call && Speaker.interruptedBy(heard)) {
                                         Speaker.stop()
@@ -216,12 +216,12 @@ object Dictation {
 
                             override fun onResult(hypothesis: String?) {
                                 val t = text(hypothesis, "text")
-                                if (!own() && mine == session && t.isNotEmpty()) cb.onText(t)
+                                if (!own() && mine == session && t.isNotEmpty() && !Speaker.soundsLikeOwn(t)) cb.onText(t)
                             }
 
                             override fun onFinalResult(hypothesis: String?) {
                                 val t = text(hypothesis, "text")
-                                if (!own() && t.isNotEmpty()) cb.onText(t)
+                                if (!own() && t.isNotEmpty() && !Speaker.soundsLikeOwn(t)) cb.onText(t)
                             }
 
                             override fun onError(exception: Exception?) {

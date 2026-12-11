@@ -3,6 +3,7 @@ package com.zebsi.tmuxremote
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
@@ -11,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
@@ -50,6 +52,82 @@ object Speaker {
     private var ready = false
     private val waiting = ArrayList<String>()
 
+    /**
+     * How replies are played: like a navigation app's directions. On a phone they go wherever
+     * music goes (car over Bluetooth too) and are mixed over it; a car with Android Auto or a
+     * car system of its own gives them their own volume. How loud they are against the music
+     * is set in the app ([Store.voiceLevel]). Music is turned down only when the user asked
+     * for it ([Store.duckMusic]).
+     */
+    private val attrs: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private var focus: AudioFocusRequest? = null // main thread only
+    private val letGo = Runnable { if (!isSpeaking) dropFocus() }
+
+    /** Main thread: music is turned down until [dropFocus]. */
+    private fun takeFocus() {
+        ui.removeCallbacks(letGo)
+        if (focus != null || !Store.duckMusic) return
+        val am = appContext?.getSystemService(AudioManager::class.java) ?: return
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attrs)
+            .setOnAudioFocusChangeListener { }
+            .build()
+        if (runCatching { am.requestAudioFocus(req) }.getOrNull() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) focus = req
+    }
+
+    private fun dropFocus() {
+        val req = focus ?: return
+        focus = null
+        runCatching { appContext?.getSystemService(AudioManager::class.java)?.abandonAudioFocusRequest(req) }
+    }
+
+    /** Main thread: music comes back up a moment after the last line, not between two lines. */
+    private fun releaseSoon() {
+        ui.removeCallbacks(letGo)
+        ui.postDelayed(letGo, 700)
+    }
+
+    /**
+     * The packed voice comes out well below the loudness of music. Each piece is first raised so
+     * its loudest point sits just under full scale (at most 3 times), then set to the user's
+     * level. Above full scale the peaks are rounded off instead of clipped, so a high level
+     * sounds denser and louder rather than broken.
+     */
+    internal fun louder(samples: FloatArray, level: Float) {
+        var peak = 0f
+        for (v in samples) { val a = if (v < 0) -v else v; if (a > peak) peak = a }
+        if (peak < 1e-4f) return
+        val gain = minOf(3f, 0.9f / peak) * level
+        for (i in samples.indices) {
+            val x = samples[i] * gain
+            val a = if (x < 0) -x else x
+            samples[i] = if (a <= 0.7f) x else (0.7f + 0.3f * kotlin.math.tanh((a - 0.7f) / 0.3f)) * (if (x < 0) -1f else 1f)
+        }
+    }
+
+    // When the last reply stopped sounding. The microphone can still hear it for a moment
+    // (car speakers, Bluetooth delay, the recogniser finishing a sentence).
+    @Volatile private var lastSound = 0L
+
+    /** True while a reply is read out and for a short tail after it. */
+    val recentlySpoke: Boolean get() = isSpeaking || SystemClock.elapsedRealtime() - lastSound < 1500
+
+    /**
+     * True when a sentence the microphone took is most likely the reply itself coming back
+     * (heard from car or phone speakers a little later): most of its words are words of what
+     * was just read out.
+     */
+    fun soundsLikeOwn(heard: String): Boolean {
+        if (SystemClock.elapsedRealtime() - lastSound > 8000 && !isSpeaking) return false
+        val w = words(heard)
+        if (w.isEmpty()) return false
+        val own = w.count { it in spoken }
+        return own * 10 >= w.size * 6
+    }
+
     /** Told once per problem, in plain words (main thread). */
     var onProblem: ((String) -> Unit)? = null
 
@@ -66,7 +144,7 @@ object Speaker {
 
     /**
      * True when what the microphone hears while a reply is read out is the user talking over it.
-     * With a headset the microphone does not hear the reply, so any word is the user. On the
+     * With a wired headset the microphone does not hear the reply, so any word is the user. On the
      * loudspeaker some of the reply can still leak in: then it takes words the reply does not hold.
      */
     fun interruptedBy(heard: String): Boolean {
@@ -80,8 +158,8 @@ object Speaker {
     private fun onHeadset(): Boolean {
         val am = appContext?.getSystemService(AudioManager::class.java) ?: return false
         return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+            // Bluetooth is left out: it may be a car, whose speakers the microphone hears well.
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
                 it.type == AudioDeviceInfo.TYPE_USB_HEADSET
         }
     }
@@ -97,6 +175,7 @@ object Speaker {
         if (Store.speechLang == "en" && !voiceBroken && packed(ctx)) {
             val mine = epoch
             pending.incrementAndGet()
+            takeFocus()
             worker.execute {
                 var first = -1L
                 try {
@@ -110,6 +189,8 @@ object Speaker {
                     ui.post { if (mine == epoch) sayWithPhone(ctx, text) }
                 } finally {
                     pending.decrementAndGet()
+                    lastSound = SystemClock.elapsedRealtime()
+                    ui.post { if (!isSpeaking) releaseSoon() }
                     done?.let { ui.post { it(first) } }
                 }
             }
@@ -135,7 +216,7 @@ object Speaker {
         val engine = voice ?: loadVoice(ctx).also { voice = it }
         val rate = engine.sampleRate()
         val out = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+            .setAudioAttributes(attrs)
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
             .setBufferSizeInBytes(maxOf(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT), rate * 2))
             .setTransferMode(AudioTrack.MODE_STREAM)
@@ -151,6 +232,7 @@ object Speaker {
                 override fun invoke(samples: FloatArray): Int {
                     if (mine != epoch) return 0
                     if (first < 0) first = SystemClock.elapsedRealtime() - t0
+                    louder(samples, Store.voiceLevel / 100f)
                     out.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
                     frames += samples.size
                     return 1
@@ -175,6 +257,13 @@ object Speaker {
             tts = TextToSpeech(ctx) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ready = true
+                    tts?.setAudioAttributes(attrs)
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(id: String?) {}
+                        override fun onDone(id: String?) { lastSound = SystemClock.elapsedRealtime(); ui.post { if (!isSpeaking) releaseSoon() } }
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(id: String?) { ui.post { if (!isSpeaking) releaseSoon() } }
+                    })
                     val queued = ArrayList(waiting)
                     waiting.clear()
                     for (t in queued) speakNow(t)
@@ -197,7 +286,9 @@ object Speaker {
         if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
             onProblem?.invoke("The voice for ${locale.displayLanguage} is not installed on this phone (Settings, Text-to-speech).")
         }
-        engine.speak(text, TextToSpeech.QUEUE_ADD, null, "say-" + SystemClock.uptimeMillis())
+        takeFocus()
+        val vol = android.os.Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, minOf(1f, Store.voiceLevel / 100f)) }
+        engine.speak(text, TextToSpeech.QUEUE_ADD, vol, "say-" + SystemClock.uptimeMillis())
     }
 
     /** A short tone: "heard you, it is sent". Comes at once, before any reply can. */
@@ -215,5 +306,6 @@ object Speaker {
         track?.let { t -> runCatching { t.pause(); t.flush() } }
         waiting.clear()
         tts?.stop()
+        releaseSoon()
     }
 }

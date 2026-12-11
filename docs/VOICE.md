@@ -64,4 +64,6 @@ call runs, and the call ends by itself when the terminal screen is closed.
   first. It makes the APK about 80 MB bigger. The published builds carry no voice, because the
   good Piper voices are trained on data that is not free for every use (ryan: CC BY-NC-SA 4.0).
 - It keeps speaking after you leave the app: while "Speak replies" is on the app stays connected in the background (a notification with "Disconnect" shows it). With the screen off it stays awake for half an hour after you left, then only speaks when the phone wakes; for longer, use a call.
+- Replies are played like a navigation app's directions: on a phone they go where music goes (car Bluetooth too) and play over it; Android Auto or a car's own system gives them a volume of their own. Menu "Voice volume" (25-300%) sets how loud they are against the music; above 100% the peaks are rounded off instead of clipped. "Music down while speaking" (off by default) turns music down during a reply.
+- Echo: a sentence heard while a reply plays, or up to 1.5 s after it, is dropped; so is one heard within 8 s whose words are mostly the reply's own. Bluetooth no longer counts as a headset (a car's speakers reach the microphone).
 - If a reply has no 🔊 line, its first two sentences are spoken.

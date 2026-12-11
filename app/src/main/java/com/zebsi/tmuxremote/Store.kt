@@ -124,6 +124,16 @@ object Store {
         get() = prefs.getBoolean("speakReplies", false)
         set(v) = prefs.edit().putBoolean("speakReplies", v).apply()
 
+    /** Loudness of the spoken replies against other sound (music), in percent (25..300). */
+    var voiceLevel: Int
+        get() = prefs.getInt("voiceLevel", 100)
+        set(v) = prefs.edit().putInt("voiceLevel", v.coerceIn(25, 300)).apply()
+
+    /** Turn music down while a reply is read out. Off: the reply only plays over it. */
+    var duckMusic: Boolean
+        get() = prefs.getBoolean("duckMusic", false)
+        set(v) = prefs.edit().putBoolean("duckMusic", v).apply()
+
     /** Dictation language: "de" or "en". */
     var speechLang: String
         get() = prefs.getString("speechLang", null) ?: if (java.util.Locale.getDefault().language == "de") "de" else "en"
