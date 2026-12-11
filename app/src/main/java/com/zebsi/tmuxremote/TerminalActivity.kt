@@ -34,6 +34,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.GravityCompat
@@ -61,7 +62,11 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
     private lateinit var overlay: TextView
     private lateinit var extraKeys: ExtraKeys
     private lateinit var heardBar: TextView
+    private lateinit var callPanel: LinearLayout
+    private lateinit var callName: TextView
+    private lateinit var callStatus: TextView
     private var dictating = false
+    private var callHidden = false
     private lateinit var session: TerminalSession
 
     private var opened = false
@@ -161,6 +166,57 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             visibility = View.GONE
         }
         frame.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+
+        // The call screen: covers the terminal while a call runs.
+        callPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Look.background)
+            setPadding(dp(24), dp(40), dp(24), dp(28))
+            isClickable = true
+            visibility = View.GONE
+        }
+        callPanel.addView(TextView(this).apply {
+            text = "ON A CALL WITH"
+            setTextColor(Look.dim)
+            letterSpacing = 0.12f
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        })
+        callName = TextView(this).apply {
+            setTextColor(Look.text)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+            setPadding(0, dp(6), 0, dp(28))
+        }
+        callPanel.addView(callName)
+        callPanel.addView(TextView(this).apply {
+            text = "🎤"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
+            background = Look.shape(this@TerminalActivity, Color.rgb(0x14, 0x2A, 0x20), 60, Look.green)
+        }, LinearLayout.LayoutParams(dp(120), dp(120)))
+        callStatus = TextView(this).apply {
+            setTextColor(Look.text)
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setPadding(0, dp(24), 0, 0)
+        }
+        callPanel.addView(callStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        callPanel.addView(TextView(this).apply {
+            text = "A pause sends what you said. You can switch the screen off or leave the app."
+            setTextColor(Look.dim)
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, 0, 0, dp(18))
+        })
+        callPanel.addView(Look.button(this, "Throw away what I just said", null, Look.text) { Call.cancelUnsent() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        callPanel.addView(Look.button(this, "Hang up", Look.red, Color.WHITE) { Call.end() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        callPanel.addView(Look.button(this, "Show the terminal", null, Look.text) { callHidden = true; showCall() },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+        frame.addView(callPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         content.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         heardBar = TextView(this).apply {
@@ -205,17 +261,34 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         TmuxLink.listener = this
         if (opened) TmuxLink.resume()
         onStatus(TmuxLink.currentStatus)
+        Call.screenVisible = true
+        Call.onChange = { showCall() }
+        showCall()
+    }
+
+    /** The call screen follows the call, which runs on its own (see [Call]). */
+    private fun showCall() {
+        if (!Call.on) callHidden = false
+        callPanel.visibility = if (Call.on && !callHidden) View.VISIBLE else View.GONE
+        callName.text = Call.name
+        callStatus.text = Call.status
     }
 
     override fun onStop() {
         super.onStop()
         started = false
+        Call.screenVisible = false
+        Call.onChange = null
+        CrashLog.note("terminal screen left (call ${Call.on}, speak ${Store.speakReplies}, keep-alive ${TmuxLink.keepAlive})")
+        // A call goes on without this screen, and needs the link to stay busy.
+        if (Call.on) return
         stopDictation()
         if (opened) TmuxLink.pause()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        CrashLog.note("terminal screen closed (call ${Call.on})")
         if (TmuxLink.listener === this) TmuxLink.listener = null
     }
 
@@ -433,6 +506,23 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         PopupMenu(this, anchor).apply {
             menu.add("Paste").setOnMenuItemClickListener { paste(); true }
             menu.add("Write a message").setOnMenuItemClickListener { compose(); true }
+            menu.add(if (Store.speakReplies) "Speak replies: on" else "Speak replies: off").setOnMenuItemClickListener { toggleSpeak(); true }
+            menu.add("Voice volume: ${Store.voiceLevel}%").setOnMenuItemClickListener { voiceVolumeDialog(); true }
+            menu.add(if (Store.duckMusic) "Music down while speaking: on" else "Music down while speaking: off").setOnMenuItemClickListener {
+                Store.duckMusic = !Store.duckMusic
+                toast(if (Store.duckMusic) "Music is turned down while a reply is read out." else "Replies play over the music.")
+                true
+            }
+            menu.add(if (Store.halfDuplex) "Don't listen while speaking: on" else "Don't listen while speaking: off").setOnMenuItemClickListener {
+                Store.halfDuplex = !Store.halfDuplex
+                toast(if (Store.halfDuplex) "In a call the microphone ignores everything while a reply plays." else "In a call you can talk over a reply to stop it.")
+                true
+            }
+            if (Store.halfDuplex) menu.add(if (Store.listenTick) "Tick when listening again: on" else "Tick when listening again: off").setOnMenuItemClickListener {
+                Store.listenTick = !Store.listenTick
+                true
+            }
+            menu.add(if (Call.on) "Hang up" else "Start a call").setOnMenuItemClickListener { toggleCall(); true }
             menu.add("What the keys do").setOnMenuItemClickListener { showKeyHelp(); true }
             menu.add("New session").setOnMenuItemClickListener { newSessionDialog(); true }
             menu.add("New window").setOnMenuItemClickListener { TmuxLink.newWindow(); true }
@@ -503,14 +593,64 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
     }
 
     override fun compose() {
+        Call.end() // the message box has its own microphone
         stopDictation()
         composeBox.show()
     }
 
+    /** Menu: read out the short spoken line that ends each reply of the session on screen. */
+    private fun toggleSpeak() {
+        val on = !Store.speakReplies
+        Store.speakReplies = on
+        Speaker.onProblem = { toast(it) }
+        if (on) Speaker.say(if (Store.speechLang == "de") "Antworten werden vorgelesen." else "Replies are read out.")
+        else Speaker.stop()
+        TmuxLink.speakingChanged(on)
+        toast(if (on) "Speaking replies of the session on screen, in ${langName()}. The host needs the voice hook." else "Speaking is off.")
+    }
+
+    /** Menu: how loud replies are against music. Letting go of the slider plays a sample. */
+    private fun voiceVolumeDialog() {
+        val label = TextView(this).apply { text = "${Store.voiceLevel}%"; textSize = 18f }
+        val bar = SeekBar(this).apply {
+            max = 275
+            progress = Store.voiceLevel - 25
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, user: Boolean) { label.text = "${p + 25}%" }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {
+                    Store.voiceLevel = progress + 25
+                    Speaker.stop()
+                    Speaker.say(if (Store.speechLang == "de") "So laut klingen die Antworten." else "This is how loud replies sound.")
+                }
+            })
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(label)
+            addView(bar)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Voice volume")
+            .setMessage("How loud replies are against music. 100% is the normal level; above it the voice is made denser, so it stays clear without crackling. The phone's media volume still sets both together.")
+            .setView(box)
+            .setPositiveButton("Done", null)
+            .show()
+    }
+
     private fun langName() = if (Store.speechLang == "de") "Deutsch" else "English"
 
-    /** Microphone key: speech is typed into the terminal at the cursor (no Enter) until tapped again. */
+    /**
+     * Microphone key: speech is typed into the terminal at the cursor until tapped again. Enter
+     * is pressed when "send" is said on its own or as the last word, see [splitSend].
+     */
     override fun dictate() {
+        if (Call.on) {
+            toast("In a call the microphone is already listening.")
+            return
+        }
+        Speaker.stop()
         if (dictating) {
             stopDictation()
             return
@@ -530,7 +670,15 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             }
 
             override fun onText(text: String) {
-                session.write("$text ")
+                // A cough or a rustle comes out as one small word: not worth typing.
+                if (isNoise(text)) return
+                // "send" said on its own or at the end presses Enter, so a message can go out without a tap.
+                val (words, send) = splitSend(text)
+                if (words.isNotEmpty()) session.write("$words ")
+                if (send) {
+                    session.write("\r")
+                    Speaker.ack()
+                }
                 if (dictating) heardBar.text = "🎤 Listening (${langName()})… tap 🎤 to stop"
             }
 
@@ -549,6 +697,31 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         heardBar.visibility = View.GONE
     }
 
+    /**
+     * Menu: a call with the session on screen. Listening and speaking go on with the screen off
+     * and the phone in a pocket, until "hang up" is said or tapped.
+     */
+    private fun toggleCall() {
+        if (Call.on) {
+            Call.end()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 31)
+            toast("Allow the microphone, then start the call again.")
+            return
+        }
+        // A call has its own microphone (it takes the phone's own voice out): end plain dictation first.
+        stopDictation()
+        Speaker.onProblem = { toast(it) }
+        if (!Call.start(this, host.id, TmuxLink.state.current?.name ?: host.label)) {
+            toast("Android did not let the call start.")
+            return
+        }
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(termView.windowToken, 0)
+        toast("Call running. You can switch the screen off or leave the app.")
+    }
+
     override fun nextDictationLanguage() {
         stopDictation()
         Store.speechLang = Dictation.LANGUAGES[(Dictation.LANGUAGES.indexOf(Store.speechLang) + 1) % Dictation.LANGUAGES.size]
@@ -564,7 +737,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             PGUP, PGDN  page up and down in programs like less or vim.
             PFX  the tmux prefix (Ctrl-b unless the host uses another). Then one more key, e.g. c = new window, d = detach, z = zoom pane.
             CTRL, ALT  apply to the next key you type: CTRL then c = Ctrl-C. Tap twice to keep it on, once more to turn it off.
-            🎤  dictation: speak, and the words are typed into the terminal. Tap again to stop. Hold to switch Deutsch/English.
+            🎤  dictation: speak, and the words are typed into the terminal. Say "send" (or "senden") at the end to press Enter. Tap again to stop. Hold to switch Deutsch/English.
             PASTE  insert the clipboard. Hold to open the message box.
             ⌨  show or hide the keyboard. Hold to show or hide the top bar.
         """.trimIndent()

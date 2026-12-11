@@ -7,6 +7,8 @@
 | Vosk (`com.alphacephei:vosk-android`) | Gradle dependency | Apache-2.0 |
 | Vosk models `vosk-model-small-de-0.15`, `vosk-model-small-en-us-0.15` | downloaded by `tools/fetch_speech_models.sh`, packed into the APK | Apache-2.0 |
 | JNA (`net.java.dev.jna:jna`) | Gradle dependency | Apache-2.0 or LGPL-2.1 |
+| sherpa-onnx 1.13.8 (with ONNX Runtime and the eSpeak NG text front end) | `app/libs/sherpa-onnx-1.13.8.aar`, downloaded by `tools/fetch_speech_models.sh` | sherpa-onnx Apache-2.0, ONNX Runtime MIT, eSpeak NG GPL-3.0-or-later |
+| Piper voice (only in builds made with `TMUXREMOTE_VOICE=...`, not in the published ones) | downloaded by `tools/fetch_speech_models.sh`, packed into the APK | per voice, see its `MODEL_CARD`; `en_US-ryan-medium` is trained on RyanSpeech, CC BY-NC-SA 4.0 (no commercial use) |
 | AndroidX annotation, core, drawerlayout | Gradle dependencies | Apache-2.0 |
 
 Changes made to the Termux code here:

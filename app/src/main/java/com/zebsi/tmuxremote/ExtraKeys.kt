@@ -45,19 +45,22 @@ class ExtraKeys(context: Context, private val host: Host) : LinearLayout(context
 
     private class Key(val label: String, val code: Int = 0, val text: String? = null, val action: String? = null, val repeat: Boolean = false)
 
+    // Keys that fire at touch-down (the repeating ones: arrows, PGUP, PGDN) stay in the upper row.
+    // The home gesture starts on the lower row; a key that fires at touch-down there gets
+    // pressed every time the app is left. The other keys fire on release and ignore that swipe.
     private val rowsDef = listOf(
         listOf(
             Key("ESC", KeyEvent.KEYCODE_ESCAPE), Key("⇧TAB", action = "shifttab"),
-            Key("/", text = "/"), Key("-", text = "-"), Key("|", text = "|"),
-            Key("PGUP", KeyEvent.KEYCODE_PAGE_UP, repeat = true),
-            Key("HOME", KeyEvent.KEYCODE_MOVE_HOME), Key("↑", KeyEvent.KEYCODE_DPAD_UP, repeat = true),
-            Key("END", KeyEvent.KEYCODE_MOVE_END), Key("PGDN", KeyEvent.KEYCODE_PAGE_DOWN, repeat = true),
+            Key("PGUP", KeyEvent.KEYCODE_PAGE_UP, repeat = true), Key("PGDN", KeyEvent.KEYCODE_PAGE_DOWN, repeat = true),
+            Key("HOME", KeyEvent.KEYCODE_MOVE_HOME), Key("END", KeyEvent.KEYCODE_MOVE_END),
+            Key("←", KeyEvent.KEYCODE_DPAD_LEFT, repeat = true), Key("↑", KeyEvent.KEYCODE_DPAD_UP, repeat = true),
+            Key("↓", KeyEvent.KEYCODE_DPAD_DOWN, repeat = true), Key("→", KeyEvent.KEYCODE_DPAD_RIGHT, repeat = true),
         ),
         listOf(
             Key("PFX", action = "prefix"), Key("CTRL", action = "ctrl"), Key("ALT", action = "alt"),
             Key("🎤", action = "mic"), Key("PASTE", action = "paste"), Key("⌨", action = "kbd"),
-            Key("←", KeyEvent.KEYCODE_DPAD_LEFT, repeat = true), Key("↓", KeyEvent.KEYCODE_DPAD_DOWN, repeat = true),
-            Key("→", KeyEvent.KEYCODE_DPAD_RIGHT, repeat = true), Key("TAB", KeyEvent.KEYCODE_TAB),
+            Key("/", text = "/"), Key("-", text = "-"), Key("|", text = "|"),
+            Key("TAB", KeyEvent.KEYCODE_TAB),
         ),
     )
 
