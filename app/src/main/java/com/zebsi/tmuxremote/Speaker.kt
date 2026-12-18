@@ -40,7 +40,10 @@ object Speaker {
 
     // The packed voice. Texts are made into sound and played one after the other on one thread.
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "voice").apply { isDaemon = true } }
-    private val pending = AtomicInteger(0)
+    private val pending = AtomicInteger()
+    private val sequence = AtomicInteger()
+    internal val playback = PlaybackWindows()
+    private val activeIds = mutableSetOf<String>()
     @Volatile private var epoch = 0 // raised by stop(): what is playing or waiting ends
     @Volatile private var track: AudioTrack? = null
     @Volatile private var voiceBroken = false
@@ -64,7 +67,7 @@ object Speaker {
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
     private var focus: AudioFocusRequest? = null // main thread only
-    private val letGo = Runnable { if (!isSpeaking) dropFocus() }
+    private val letGo = Runnable { if (pending.get() == 0 && tts?.isSpeaking != true) dropFocus() }
 
     /** Main thread: music is turned down until [dropFocus]. */
     private fun takeFocus() {
@@ -112,11 +115,27 @@ object Speaker {
     // (car speakers, Bluetooth delay, the recogniser finishing a sentence).
     @Volatile private var lastSound = 0L
 
-    /**
-     * True while a reply is read out and for a short tail after it was heard: 0.5 s, or 0.9 s over
-     * Bluetooth, where the car or earbuds may play it a little later than the phone can tell.
-     */
-    val recentlySpoke: Boolean get() = isSpeaking || SystemClock.elapsedRealtime() - lastSound < (if (onBluetooth()) 900 else 500)
+    val recentlySpoke: Boolean get() = playback.active(System.nanoTime(), includeTail = true)
+
+    @Synchronized
+    private fun started(id: String, allowedEpoch: Int): Boolean {
+        if (allowedEpoch != epoch) return false
+        val now = System.nanoTime()
+        activeIds.add(id)
+        playback.start(id, now)
+        CrashLog.note("speaking start $id at ${now / 1_000_000} ms")
+        return true
+    }
+
+    @Synchronized
+    private fun ended(id: String, now: Long = System.nanoTime()) {
+        if (!activeIds.remove(id)) return
+        val tailMs = if (onBluetooth()) 900L else 500L
+        playback.end(id, now, tailMs * 1_000_000)
+        lastSound = SystemClock.elapsedRealtime()
+        CrashLog.note("speaking end $id at ${now / 1_000_000} ms, tail ${tailMs} ms")
+        ui.post { releaseSoon() }
+    }
 
     /**
      * True when a sentence the microphone took is most likely the reply itself coming back
@@ -138,7 +157,7 @@ object Speaker {
         appContext = context.applicationContext
     }
 
-    val isSpeaking: Boolean get() = pending.get() > 0 || tts?.isSpeaking == true
+    val isSpeaking: Boolean get() = playback.active(System.nanoTime(), includeTail = false)
 
     // The words being read out, to tell the phone's own voice in the microphone from the user's.
     @Volatile private var spoken: Set<String> = emptySet()
@@ -205,7 +224,6 @@ object Speaker {
                     ui.post { if (mine == epoch) sayWithPhone(ctx, text) }
                 } finally {
                     pending.decrementAndGet()
-                    lastSound = SystemClock.elapsedRealtime()
                     ui.post { if (!isSpeaking) releaseSoon() }
                     done?.let { ui.post { it(first) } }
                 }
@@ -237,45 +255,72 @@ object Speaker {
             .setBufferSizeInBytes(maxOf(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT), rate * 2))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .build()
-        var frames = 0
         var first = -1L
         try {
             track = out
-            out.play()
-            // A real class, not a lambda: the library looks the method up by its exact
-            // signature (float array in, Integer out), which a compiled lambda does not have.
+            // A real class: the library looks up the exact (float array, Integer) signature.
             val play = object : Function1<FloatArray, Int> {
                 override fun invoke(samples: FloatArray): Int {
                     if (mine != epoch) return 0
-                    if (first < 0) first = SystemClock.elapsedRealtime() - t0
+                    if (samples.isEmpty()) return 1
                     louder(samples, Store.voiceLevel / 100f)
-                    out.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
-                    frames += samples.size
-                    return 1
+                    val id = "packed-${sequence.incrementAndGet()}"
+                    // Queue the beginning before play so loading and synthesis stay outside
+                    // the speaking window. Cancellation and starting playback are serialized.
+                    val primed = out.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
+                    check(primed >= 0) { "AudioTrack prime failed ($primed)" }
+                    synchronized(this@Speaker) {
+                        if (mine != epoch) return 0
+                        out.play()
+                        started(id, mine)
+                    }
+                    try {
+                        if (first < 0) first = SystemClock.elapsedRealtime() - t0
+                        var written = primed
+                        while (written < samples.size && mine == epoch) {
+                            val n = out.write(samples, written, samples.size - written, AudioTrack.WRITE_BLOCKING)
+                            if (mine != epoch) return 0
+                            check(n > 0) { "AudioTrack write failed ($n)" }
+                            written += n
+                        }
+                        // A short final chunk may be smaller than the startup threshold.
+                        // Fill it with silence, but only wait for the speech frames.
+                        if (written < out.bufferSizeInFrames && mine == epoch) {
+                            val padding = FloatArray(out.bufferSizeInFrames - written)
+                            val n = out.write(padding, 0, padding.size, AudioTrack.WRITE_BLOCKING)
+                            if (mine != epoch) return 0
+                            check(n == padding.size) { "AudioTrack padding failed ($n)" }
+                        }
+                        awaitPresentation(out, written, rate, mine)
+                    } finally {
+                        ended(id)
+                        out.pause()
+                        out.flush() // also resets the head position for the next chunk
+                    }
+                    return if (mine == epoch) 1 else 0
                 }
             }
             engine.generateWithCallback(text, 0, 1.0f, play)
-            // The last second is still in the buffer: wait until it has really been heard. The
-            // timestamp says which frame leaves the speaker when, Bluetooth delay included where
-            // the phone knows it; the play head (frames handed to the hardware) is the fallback.
-            val end = SystemClock.elapsedRealtime() + frames * 1000L / rate + 2000
-            val ts = android.media.AudioTimestamp()
-            while (mine == epoch && SystemClock.elapsedRealtime() < end) {
-                val heard = if (out.getTimestamp(ts)) {
-                    ts.framePosition + (System.nanoTime() - ts.nanoTime) * rate / 1_000_000_000L
-                } else {
-                    out.playbackHeadPosition.toLong()
-                }
-                if (heard >= frames) break
-                Thread.sleep(20)
-            }
         } finally {
             track = null
             runCatching { out.stop() }
             out.release()
         }
-        Log.i(TAG, "said ${frames * 1000L / rate} ms of sound, first after $first ms")
+        Log.i(TAG, "first sound after $first ms")
         return first
+    }
+
+    private fun awaitPresentation(out: AudioTrack, frames: Int, rate: Int, mine: Int) {
+        // Only the track buffer can remain after a blocking write, even on a long line.
+        val deadline = System.nanoTime() + out.bufferSizeInFrames * 1_000_000_000L / rate + 250_000_000L
+        val ts = android.media.AudioTimestamp()
+        while (mine == epoch && System.nanoTime() < deadline) {
+            val heard = if (out.getTimestamp(ts)) {
+                ts.framePosition + (System.nanoTime() - ts.nanoTime) * rate / 1_000_000_000L
+            } else out.playbackHeadPosition.toLong() and 0xffffffffL
+            if (heard >= frames) return
+            Thread.sleep(10)
+        }
     }
 
     private fun sayWithPhone(ctx: Context, text: String) {
@@ -286,10 +331,14 @@ object Speaker {
                     ready = true
                     tts?.setAudioAttributes(attrs)
                     tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(id: String?) {}
-                        override fun onDone(id: String?) { lastSound = SystemClock.elapsedRealtime(); ui.post { if (!isSpeaking) releaseSoon() } }
+                        override fun onStart(id: String?) {
+                            val generation = id?.substringBefore('/')?.toIntOrNull() ?: return
+                            started(id, generation)
+                        }
+                        override fun onDone(id: String?) { id?.let { ended(it) } }
+                        override fun onStop(id: String?, interrupted: Boolean) { id?.let { ended(it) } }
                         @Deprecated("Deprecated in Java")
-                        override fun onError(id: String?) { ui.post { if (!isSpeaking) releaseSoon() } }
+                        override fun onError(id: String?) { id?.let { ended(it) }; ui.post { releaseSoon() } }
                     })
                     val queued = ArrayList(waiting)
                     waiting.clear()
@@ -315,7 +364,7 @@ object Speaker {
         }
         takeFocus()
         val vol = android.os.Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, minOf(1f, Store.voiceLevel / 100f)) }
-        engine.speak(text, TextToSpeech.QUEUE_ADD, vol, "say-" + SystemClock.uptimeMillis())
+        if (engine.speak(text, TextToSpeech.QUEUE_ADD, vol, "$epoch/phone-${sequence.incrementAndGet()}") == TextToSpeech.ERROR) releaseSoon()
     }
 
     /** A short tone: "heard you, it is sent". Comes at once, before any reply can. */
@@ -338,7 +387,10 @@ object Speaker {
 
     /** Be quiet now and forget what was queued. */
     fun stop() {
-        epoch++
+        synchronized(this) {
+            epoch++
+            activeIds.toList().forEach { ended(it) }
+        }
         track?.let { t -> runCatching { t.pause(); t.flush() } }
         waiting.clear()
         tts?.stop()

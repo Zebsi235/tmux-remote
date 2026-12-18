@@ -3,6 +3,7 @@ package com.zebsi.tmuxremote
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioTimestamp
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -95,7 +96,12 @@ object Dictation {
      * use in calls: what the loudspeaker plays is taken out of the recording, and steady noise
      * is damped. That is what lets the user talk while a reply is being read out.
      */
-    private class Mic(private val rec: Recognizer, private val listener: RecognitionListener, private val onOpen: () -> Unit) {
+    private class Mic(
+        private val rec: Recognizer,
+        private val listener: RecognitionListener,
+        private val filtered: RecognitionListener,
+        private val onOpen: () -> Unit
+    ) {
         @Volatile private var run = true
 
         @SuppressLint("MissingPermission")
@@ -114,24 +120,52 @@ object Dictation {
                 try {
                     ar.startRecording()
                     val buf = ShortArray(1600)
-                    var deaf = false
+                    val stamp = AudioTimestamp()
+                    val gate = CallAudioGate()
+                    var framesRead = 0L
+                    var sink = if (Store.halfDuplex) filtered else listener
+                    fun finish(target: RecognitionListener) {
+                        val result = rec.finalResult
+                        rec.reset()
+                        ui.post { target.onResult(result); target.onPartialResult("") }
+                    }
                     while (run) {
                         val n = ar.read(buf, 0, buf.size)
                         if (n < 0) break
                         if (n == 0) continue
-                        // "Don't listen while speaking": when a reply is over, what the recogniser
-                        // heard of it is thrown away, so the user's next words start a clean sentence
-                        // at once instead of being glued to (and dropped with) the reply's echo.
-                        val now = Store.halfDuplex && Speaker.recentlySpoke
-                        if (deaf && !now) {
-                            rec.reset()
-                            ui.post { listener.onPartialResult(REOPENED); onOpen() }
+                        val readEnd = System.nanoTime()
+                        val target = if (Store.halfDuplex) filtered else listener
+                        if (target !== sink) {
+                            finish(sink)
+                            sink = target
                         }
-                        deaf = now
-                        if (rec.acceptWaveForm(buf, n)) rec.result.let { ui.post { listener.onResult(it) } }
-                        else rec.partialResult.let { ui.post { listener.onPartialResult(it) } }
+                        val ranges = if (target === filtered) {
+                            val first = if (ar.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                                // After a recorder overrun, unread frames older than its buffer
+                                // are gone. Re-anchor the counter instead of dating all later
+                                // speech before the overrun.
+                                framesRead = maxOf(framesRead, stamp.framePosition - ar.bufferSizeInFrames - n)
+                                (stamp.nanoTime + (framesRead - stamp.framePosition) * 62_500L)
+                                    .coerceAtMost(readEnd - n * 62_500L)
+                            } else readEnd - n * 62_500L
+                            Speaker.playback.mutedSamples(first, n)
+                        } else emptyList()
+                        framesRead += n
+                        gate.read(n, ranges, { finish(target) }, {
+                            if (target === filtered) ui.post { onOpen() }
+                        }) { offset, size ->
+                            val samples = if (offset == 0) buf else buf.copyOfRange(offset, offset + size)
+                            if (rec.acceptWaveForm(samples, size)) {
+                                val result = rec.result
+                                ui.post { target.onResult(result) }
+                            } else {
+                                val partial = rec.partialResult
+                                ui.post { target.onPartialResult(partial) }
+                            }
+                        }
                     }
-                    rec.finalResult.let { ui.post { listener.onFinalResult(it) } }
+                    val result = rec.finalResult
+                    ui.post { sink.onFinalResult(result) }
                 } catch (e: Exception) {
                     ui.post { listener.onError(e) }
                 } finally {
@@ -182,9 +216,6 @@ object Dictation {
         return m
     }
 
-    /** Sent by the call microphone to its listener when it listens again after a reply. */
-    private const val REOPENED = "{\"reopened\":true}"
-
     /** Below this mean word confidence a sentence in a call is taken for noise or music. */
     private const val MIN_CONFIDENCE = 0.55
 
@@ -218,7 +249,7 @@ object Dictation {
                         return@post
                     }
                     try {
-                        val listener = object : RecognitionListener {
+                        fun listener(filtered: Boolean) = object : RecognitionListener {
                             // The microphone also hears the phone reading a reply out. A sentence
                             // that overlaps with that is the phone's own voice and is dropped.
                             var echo = false
@@ -232,15 +263,9 @@ object Dictation {
                             }
 
                             override fun onPartialResult(hypothesis: String?) {
-                                if (hypothesis == REOPENED) {
-                                    // The recogniser was reset after a reply: a new sentence starts clean.
-                                    echo = false
-                                    barged = false
-                                    if (mine == session) cb.onPartial("")
-                                    return
-                                }
+                                if (mine != session) return
                                 val heard = text(hypothesis, "partial")
-                                if (Speaker.recentlySpoke && !barged) {
+                                if (!filtered && Speaker.recentlySpoke && !barged) {
                                     // In a call the user may talk over a reply (when "Don't listen while
                                     // speaking" is off): that ends the reading and is taken as said.
                                     if (call && Speaker.interruptedBy(heard)) {
@@ -261,7 +286,7 @@ object Dictation {
 
                             override fun onFinalResult(hypothesis: String?) {
                                 val t = text(hypothesis, "text")
-                                if (t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
+                                if ((!call || mine == session) && t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
                             }
 
                             /**
@@ -278,8 +303,8 @@ object Dictation {
                                 val why = when {
                                     wasBarge && !wasEcho -> return true
                                     wasEcho -> "heard while speaking"
-                                    Speaker.recentlySpoke -> "right after speaking"
-                                    Speaker.soundsLikeOwn(t) -> "the reply's own words"
+                                    !filtered && Speaker.recentlySpoke -> "right after speaking"
+                                    !filtered && Speaker.soundsLikeOwn(t) -> "the reply's own words"
                                     call && confidence(json) < MIN_CONFIDENCE -> "unsure (%.2f)".format(confidence(json))
                                     else -> return true
                                 }
@@ -294,11 +319,11 @@ object Dictation {
                             override fun onTimeout() {}
                         }
                         if (call) {
-                            mic = Mic(rec, listener) { if (mine == session) cb.onListening() }.also { it.start() }
+                            mic = Mic(rec, listener(false), listener(true)) { if (mine == session) cb.onListening() }.also { it.start() }
                         } else {
                             val svc = SpeechService(rec, 16000f)
                             service = svc
-                            svc.startListening(listener)
+                            svc.startListening(listener(false))
                         }
                         onReady()
                     } catch (e: Exception) {
