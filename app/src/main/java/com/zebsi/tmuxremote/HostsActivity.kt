@@ -21,6 +21,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ScrollView
@@ -54,23 +55,36 @@ class HostsActivity : Activity() {
                     Log.i("TmuxRemoteSpeech", "$lang (${SystemClock.elapsedRealtime() - t0} ms): $it")
                 }
             }
+            // The same for the packed voice: say a text and write the time to the first sound to the log.
+            intent.getStringExtra("saytest")?.let { text ->
+                Speaker.say(text) { Log.i("TmuxRemoteSpeech", "saytest: first sound after $it ms") }
+            }
         }
 
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(0x10, 0x14, 0x18)) }
-        root.addView(TextView(this).apply {
-            text = "Tmux Remote"
-            setTextColor(Color.WHITE)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Look.background) }
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), dp(22), dp(20), dp(14)) }
+        head.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        val names = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0) }
+        names.addView(TextView(this).apply {
+            text = applicationInfo.loadLabel(packageManager)
+            setTextColor(Look.text)
             typeface = Typeface.DEFAULT_BOLD
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-            setPadding(dp(20), dp(20), dp(20), dp(12))
         })
+        names.addView(TextView(this).apply {
+            text = "Your terminal sessions, by hand or by voice"
+            setTextColor(Look.dim)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        })
+        head.addView(names)
+        root.addView(head)
         list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        val buttons = LinearLayout(this).apply { setPadding(dp(12), dp(8), dp(12), dp(12)) }
-        buttons.addView(Button(this).apply { text = "Add host"; setOnClickListener { editHost(Host()) } },
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        buttons.addView(Button(this).apply { text = "This phone's key"; setOnClickListener { showAppKey() } },
+        val buttons = LinearLayout(this).apply { setPadding(dp(16), dp(8), dp(16), dp(16)) }
+        buttons.addView(Look.button(this, "This phone's key", null, Look.text) { showAppKey() },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10) })
+        buttons.addView(Look.button(this, "Add host", Look.green, Look.onGreen) { editHost(Host()) },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(buttons)
         setContentView(root)
@@ -96,35 +110,54 @@ class HostsActivity : Activity() {
         if (hosts.isEmpty()) {
             list.addView(TextView(this).apply {
                 text = "No hosts yet.\n\n1. Tap \"This phone's key\" and add the shown line to ~/.ssh/authorized_keys on the host (or use a password or your own key).\n2. Tap \"Add host\"."
-                setTextColor(Color.LTGRAY)
+                setTextColor(Look.dim)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                setPadding(dp(20), dp(20), dp(20), dp(20))
-            })
+                setLineSpacing(dp(3).toFloat(), 1f)
+                setPadding(dp(18), dp(18), dp(18), dp(18))
+                background = Look.shape(this@HostsActivity, Look.card, 16, Look.line)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(16), dp(8), dp(16), dp(8)) })
             return
         }
         for (h in hosts) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(20), dp(14), dp(20), dp(14))
+            val card = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(14), dp(14), dp(14))
+                background = Look.shape(this@HostsActivity, Look.card, 16, Look.line)
                 setOnClickListener { connect(h.id) }
                 setOnLongClickListener { hostMenu(it, h); true }
             }
+            // A round badge with the first letter, so hosts are told apart at a glance.
+            card.addView(TextView(this).apply {
+                text = h.label.trim().take(1).uppercase()
+                gravity = Gravity.CENTER
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Look.green)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                background = Look.shape(this@HostsActivity, Color.rgb(0x14, 0x2A, 0x20), 22)
+            }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            val row = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(8), 0) }
             row.addView(TextView(this).apply {
                 text = h.label
-                setTextColor(Color.WHITE)
+                setTextColor(Look.text)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             })
             val how = when (h.auth) { Auth.APP_KEY -> "phone key"; Auth.IMPORTED_KEY -> "imported key"; else -> "password" }
             row.addView(TextView(this).apply {
                 text = "${h.user}@${h.host}:${h.port} · $how" + (if (h.lastSession.isNotEmpty()) " · last: ${h.lastSession}" else "")
-                setTextColor(Color.GRAY)
+                setTextColor(Look.dim)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             })
-            list.addView(row)
+            card.addView(row, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            card.addView(TextView(this).apply {
+                text = "›"
+                setTextColor(Look.dim)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            })
+            list.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(dp(16), dp(6), dp(16), dp(6)) })
         }
         list.addView(TextView(this).apply {
             text = "Tap to connect. Hold for edit or delete."
-            setTextColor(Color.DKGRAY)
+            setTextColor(Look.dim)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(20), dp(12), dp(20), dp(12))
         })

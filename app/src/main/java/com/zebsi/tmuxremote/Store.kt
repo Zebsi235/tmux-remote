@@ -114,6 +114,36 @@ object Store {
         get() = prefs.getBoolean("askedBattery", false)
         set(v) = prefs.edit().putBoolean("askedBattery", v).apply()
 
+    /** Time of the newest process end that [CrashLog] has already noted. */
+    var exitSeen: Long
+        get() = prefs.getLong("exitSeen", 0L)
+        set(v) = prefs.edit().putLong("exitSeen", v).apply()
+
+    /** Read out the short spoken line of each reply in the session on screen. */
+    var speakReplies: Boolean
+        get() = prefs.getBoolean("speakReplies", false)
+        set(v) = prefs.edit().putBoolean("speakReplies", v).apply()
+
+    /** Loudness of the spoken replies against other sound (music), in percent (25..300). */
+    var voiceLevel: Int
+        get() = prefs.getInt("voiceLevel", 100)
+        set(v) = prefs.edit().putInt("voiceLevel", v.coerceIn(25, 300)).apply()
+
+    /** Turn music down while a reply is read out. Off: the reply only plays over it. */
+    var duckMusic: Boolean
+        get() = prefs.getBoolean("duckMusic", false)
+        set(v) = prefs.edit().putBoolean("duckMusic", v).apply()
+
+    /** In a call, ignore the microphone while a reply plays (and a moment after). Off: talk over it. */
+    var halfDuplex: Boolean
+        get() = prefs.getBoolean("halfDuplex", true)
+        set(v) = prefs.edit().putBoolean("halfDuplex", v).apply()
+
+    /** In a call, a soft tick when the microphone counts again after a reply. */
+    var listenTick: Boolean
+        get() = prefs.getBoolean("listenTick", true)
+        set(v) = prefs.edit().putBoolean("listenTick", v).apply()
+
     /** Dictation language: "de" or "en". */
     var speechLang: String
         get() = prefs.getString("speechLang", null) ?: if (java.util.Locale.getDefault().language == "de") "de" else "en"

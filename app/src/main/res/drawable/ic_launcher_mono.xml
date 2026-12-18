@@ -1,14 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The launcher icon in one colour, for themed icons. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.86" android:scaleY="0.86">
-    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2.4"
-        android:pathData="M31,29H77a6,6 0 0 1 6,6V73a6,6 0 0 1 -6,6H31a6,6 0 0 1 -6,-6V35a6,6 0 0 1 6,-6Z" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M25,70H83V73a6,6 0 0 1 -6,6H31a6,6 0 0 1 -6,-6Z" />
-    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="2" android:pathData="M56,29.8V70M56,49.5H82.2" />
-    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="3.4" android:strokeLineCap="round" android:strokeLineJoin="round"
-        android:pathData="M32,43L39,49L32,55" />
-    <path android:fillColor="#FFFFFFFF" android:pathData="M42.5,52h7v3.4h-7z" />
+    <group android:pivotX="54" android:pivotY="54" android:scaleX="0.667" android:scaleY="0.667">
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="8" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M24,36L42,54L24,72" />
+    <path android:strokeColor="#FFFFFFFF" android:strokeWidth="5.2" android:strokeLineCap="round"
+        android:pathData="M52.6,49.6V58.4 M62.0,39.6V68.4 M71.4,45.6V62.4 M80.8,34.6V73.4 M90.2,47.6V60.4" />
     </group>
 </vector>
