@@ -53,7 +53,8 @@ object Speaker {
     // The phone's own engine.
     private var tts: TextToSpeech? = null
     private var ready = false
-    private val waiting = ArrayList<String>()
+    private data class Line(val text: String, val label: String)
+    private val waiting = ArrayList<Line>()
 
     /**
      * How replies are played: like a navigation app's directions. On a phone they go wherever
@@ -203,9 +204,11 @@ object Speaker {
         hasVoice ?: (!ctx.assets.list("speech/$VOICE").isNullOrEmpty()).also { hasVoice = it }
 
     /** [done] (for the self-test) gets the milliseconds until the first sound, or -1 when the packed voice did not speak. */
-    fun say(text: String, done: ((Long) -> Unit)? = null) {
+    fun say(text: String, source: String? = null, done: ((Long) -> Unit)? = null) {
         if (text.isBlank()) return
         val ctx = appContext ?: return
+        val label = if (source == null) "" else " log=${source.take(64)} ${text.take(30)}"
+        val line = Line(text, label)
         spoken = (if (isSpeaking) spoken else emptySet()) + words(text)
         if (Store.speechLang == "en" && !voiceBroken && packed(ctx)) {
             val mine = epoch
@@ -217,11 +220,11 @@ object Speaker {
                     // The library reads the text as plain UTF-8, which Java does not hand over for
                     // signs beyond the basic plane (emoji), and it has nothing to say without a letter.
                     val plain = text.filter { !it.isSurrogate() && !it.isISOControl() }
-                    if (mine == epoch && plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine)
+                    if (mine == epoch && plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine, label)
                 } catch (e: Throwable) {
                     Log.w(TAG, "packed voice failed", e)
                     voiceBroken = true
-                    ui.post { if (mine == epoch) sayWithPhone(ctx, text) }
+                    ui.post { if (mine == epoch) sayWithPhone(ctx, line) }
                 } finally {
                     pending.decrementAndGet()
                     ui.post { if (!isSpeaking) releaseSoon() }
@@ -230,7 +233,7 @@ object Speaker {
             }
             return
         }
-        sayWithPhone(ctx, text)
+        sayWithPhone(ctx, line)
     }
 
     private fun loadVoice(ctx: Context): OfflineTts {
@@ -245,7 +248,7 @@ object Speaker {
     }
 
     /** Worker thread: sound is made sentence by sentence and played as it comes. Returns ms to the first sound. */
-    private fun speakPacked(ctx: Context, text: String, mine: Int): Long {
+    private fun speakPacked(ctx: Context, text: String, mine: Int, label: String): Long {
         val t0 = SystemClock.elapsedRealtime()
         val engine = voice ?: loadVoice(ctx).also { voice = it }
         val rate = engine.sampleRate()
@@ -264,11 +267,12 @@ object Speaker {
                     if (mine != epoch) return 0
                     if (samples.isEmpty()) return 1
                     louder(samples, Store.voiceLevel / 100f)
-                    val id = "packed-${sequence.incrementAndGet()}"
+                    val id = "packed-${sequence.incrementAndGet()}$label"
                     // Queue the beginning before play so loading and synthesis stay outside
                     // the speaking window. Cancellation and starting playback are serialized.
                     val primed = out.write(samples, 0, samples.size, AudioTrack.WRITE_NON_BLOCKING)
                     check(primed >= 0) { "AudioTrack prime failed ($primed)" }
+                    val playStart = System.nanoTime()
                     synchronized(this@Speaker) {
                         if (mine != epoch) return 0
                         out.play()
@@ -291,7 +295,7 @@ object Speaker {
                             if (mine != epoch) return 0
                             check(n == padding.size) { "AudioTrack padding failed ($n)" }
                         }
-                        awaitPresentation(out, written, rate, mine)
+                        awaitPresentation(out, written, rate, mine, playStart)
                     } finally {
                         ended(id)
                         out.pause()
@@ -310,12 +314,12 @@ object Speaker {
         return first
     }
 
-    private fun awaitPresentation(out: AudioTrack, frames: Int, rate: Int, mine: Int) {
+    private fun awaitPresentation(out: AudioTrack, frames: Int, rate: Int, mine: Int, playStart: Long) {
         // Only the track buffer can remain after a blocking write, even on a long line.
         val deadline = System.nanoTime() + out.bufferSizeInFrames * 1_000_000_000L / rate + 250_000_000L
         val ts = android.media.AudioTimestamp()
         while (mine == epoch && System.nanoTime() < deadline) {
-            val heard = if (out.getTimestamp(ts)) {
+            val heard = if (out.getTimestamp(ts) && ts.nanoTime >= playStart && ts.framePosition <= out.bufferSizeInFrames.coerceAtLeast(frames)) {
                 ts.framePosition + (System.nanoTime() - ts.nanoTime) * rate / 1_000_000_000L
             } else out.playbackHeadPosition.toLong() and 0xffffffffL
             if (heard >= frames) return
@@ -323,9 +327,9 @@ object Speaker {
         }
     }
 
-    private fun sayWithPhone(ctx: Context, text: String) {
+    private fun sayWithPhone(ctx: Context, line: Line) {
         if (tts == null) {
-            waiting.add(text)
+            waiting.add(line)
             tts = TextToSpeech(ctx) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ready = true
@@ -352,10 +356,10 @@ object Speaker {
             }
             return
         }
-        if (!ready) waiting.add(text) else speakNow(text)
+        if (!ready) waiting.add(line) else speakNow(line)
     }
 
-    private fun speakNow(text: String) {
+    private fun speakNow(line: Line) {
         val engine = tts ?: return
         val locale = if (Store.speechLang == "de") Locale.GERMANY else Locale.US
         val r = engine.setLanguage(locale)
@@ -364,7 +368,7 @@ object Speaker {
         }
         takeFocus()
         val vol = android.os.Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, minOf(1f, Store.voiceLevel / 100f)) }
-        if (engine.speak(text, TextToSpeech.QUEUE_ADD, vol, "$epoch/phone-${sequence.incrementAndGet()}") == TextToSpeech.ERROR) releaseSoon()
+        if (engine.speak(line.text, TextToSpeech.QUEUE_ADD, vol, "$epoch/phone-${sequence.incrementAndGet()}${line.label}") == TextToSpeech.ERROR) releaseSoon()
     }
 
     /** A short tone: "heard you, it is sent". Comes at once, before any reply can. */
@@ -372,6 +376,19 @@ object Speaker {
         runCatching {
             val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
             tone.startTone(ToneGenerator.TONE_PROP_ACK, 150)
+            ui.postDelayed({ tone.release() }, 600)
+        }
+    }
+
+    fun callFeedback(sent: Boolean) {
+        val pattern = if (sent) longArrayOf(0, 60) else longArrayOf(0, 90, 90, 90)
+        runCatching {
+            val effect = android.os.VibrationEffect.createWaveform(pattern, -1)
+            appContext?.getSystemService(android.os.Vibrator::class.java)?.vibrate(effect)
+        }
+        if (sent) ack() else runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            tone.startTone(ToneGenerator.TONE_PROP_NACK, 200)
             ui.postDelayed({ tone.release() }, 600)
         }
     }

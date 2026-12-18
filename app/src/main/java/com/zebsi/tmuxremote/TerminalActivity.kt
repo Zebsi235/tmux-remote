@@ -271,7 +271,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         if (!Call.on) callHidden = false
         callPanel.visibility = if (Call.on && !callHidden) View.VISIBLE else View.GONE
         callName.text = Call.name
-        callStatus.text = Call.status
+        callStatus.text = listOf(Call.lastOutcome, Call.status).filter { it.isNotEmpty() }.joinToString("\n\n")
     }
 
     override fun onStop() {

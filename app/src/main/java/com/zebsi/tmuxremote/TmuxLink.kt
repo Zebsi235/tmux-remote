@@ -110,7 +110,7 @@ object TmuxLink {
     @Volatile var alertSink: ((Host, Alert) -> Unit)? = null
 
     /** Gets each spoken line of the session on screen while "Speak replies" is on. */
-    @Volatile var speakSink: ((String) -> Unit)? = null
+    @Volatile var speakSink: ((TmuxScripts.Said) -> Unit)? = null
     @Volatile private var sayOffset = -1L
 
     init {
@@ -476,20 +476,38 @@ object TmuxLink {
         transport.write(b, 0, b.size)
     }
 
+    /** All pieces of a call message, including Enter, must reach the same SSH channel. */
+    class CallInput internal constructor(private val channel: Session?) {
+        private var failed = false // accessed on tx, in typing order
+        fun write(text: String, done: ((Boolean) -> Unit)? = null) {
+            tx.execute {
+                if (!failed) failed = !writeInput(channel, text.toByteArray())
+                val success = !failed
+                if (done != null) ui.post { done(success) }
+            }
+        }
+    }
+
+    fun callInput() = CallInput(main)
+
+    private fun writeInput(channel: Session?, bytes: ByteArray): Boolean {
+        if (channel == null || channel !== main) return false
+        val g = gen
+        return try {
+            channel.stdin.write(bytes)
+            channel.stdin.flush()
+            true
+        } catch (e: IOException) {
+            if (channel === main) lost(g)
+            false
+        }
+    }
+
     private val transport = object : TerminalSession.Transport {
         override fun write(data: ByteArray, offset: Int, count: Int) {
             val copy = data.copyOfRange(offset, offset + count)
             val s = main ?: return
-            val g = gen
-            tx.execute {
-                try {
-                    val out = s.stdin
-                    out.write(copy)
-                    out.flush()
-                } catch (e: IOException) {
-                    if (s === main) lost(g)
-                }
-            }
+            tx.execute { writeInput(s, copy) }
         }
 
         override fun resize(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
@@ -578,7 +596,7 @@ object TmuxLink {
                 if (g == gen && said.status == 0) {
                     val res = TmuxScripts.parseSay(said.out, sayOffset)
                     sayOffset = res.offset
-                    for (s in res.said) if (s.sessionId == st.currentId) speakSink?.invoke(s.text)
+                    for (s in res.said) if (s.sessionId == st.currentId) speakSink?.invoke(s)
                 }
             }
         } catch (e: Exception) {

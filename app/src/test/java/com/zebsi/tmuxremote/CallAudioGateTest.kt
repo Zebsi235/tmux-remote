@@ -38,6 +38,15 @@ class CallAudioGateTest {
         assertEquals(listOf("audio 0 400", "finish", "listen", "audio 1200 400"), events)
     }
 
+    @Test fun discardedRecognizerReceivesOnlyOverlappingFramesOnce() {
+        val audio = mutableListOf<String>()
+        val overlap = listOf(20..59, 40..79)
+        gate.read(100, overlap, { audio.add("close") }, { audio.add("open") },
+            { offset, size -> audio.add("discard $offset $size") },
+            { offset, size -> audio.add("keep $offset $size") })
+        assertEquals(listOf("keep 0 20", "close", "discard 20 40", "discard 60 20", "open", "keep 80 20"), audio)
+    }
+
     @Test fun overlappingTailsReopenOnceAndStaleEndCannotExtendThem() {
         windows.start("first", ms(1000))
         windows.end("first", ms(2000), ms(500))

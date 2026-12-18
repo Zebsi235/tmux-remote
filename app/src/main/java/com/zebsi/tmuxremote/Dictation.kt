@@ -76,6 +76,7 @@ object Dictation {
 
         /** A finished sentence. */
         fun onText(text: String)
+        fun onDropped(text: String, reason: String) {}
         fun onError(message: String)
 
         /** In a call with "Don't listen while speaking": a reply is over and the microphone counts again. */
@@ -100,6 +101,7 @@ object Dictation {
         private val rec: Recognizer,
         private val listener: RecognitionListener,
         private val filtered: RecognitionListener,
+        private val muted: RecognitionListener,
         private val onOpen: () -> Unit
     ) {
         @Volatile private var run = true
@@ -124,10 +126,24 @@ object Dictation {
                     val gate = CallAudioGate()
                     var framesRead = 0L
                     var sink = if (Store.halfDuplex) filtered else listener
-                    fun finish(target: RecognitionListener) {
+                    fun changeSink(next: RecognitionListener) {
+                        if (next === sink) return
+                        val previous = sink
                         val result = rec.finalResult
                         rec.reset()
-                        ui.post { target.onResult(result); target.onPartialResult("") }
+                        ui.post { previous.onResult(result); previous.onPartialResult("") }
+                        sink = next
+                    }
+                    fun decode(target: RecognitionListener, offset: Int, size: Int) {
+                        changeSink(target)
+                        val samples = if (offset == 0) buf else buf.copyOfRange(offset, offset + size)
+                        if (rec.acceptWaveForm(samples, size)) {
+                            val result = rec.result
+                            ui.post { target.onResult(result) }
+                        } else if (target !== muted) {
+                            val partial = rec.partialResult
+                            ui.post { target.onPartialResult(partial) }
+                        }
                     }
                     while (run) {
                         val n = ar.read(buf, 0, buf.size)
@@ -135,10 +151,6 @@ object Dictation {
                         if (n == 0) continue
                         val readEnd = System.nanoTime()
                         val target = if (Store.halfDuplex) filtered else listener
-                        if (target !== sink) {
-                            finish(sink)
-                            sink = target
-                        }
                         val ranges = if (target === filtered) {
                             val first = if (ar.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
                                 // After a recorder overrun, unread frames older than its buffer
@@ -151,17 +163,11 @@ object Dictation {
                             Speaker.playback.mutedSamples(first, n)
                         } else emptyList()
                         framesRead += n
-                        gate.read(n, ranges, { finish(target) }, {
+                        gate.read(n, ranges, { changeSink(muted) }, {
+                            changeSink(target)
                             if (target === filtered) ui.post { onOpen() }
-                        }) { offset, size ->
-                            val samples = if (offset == 0) buf else buf.copyOfRange(offset, offset + size)
-                            if (rec.acceptWaveForm(samples, size)) {
-                                val result = rec.result
-                                ui.post { target.onResult(result) }
-                            } else {
-                                val partial = rec.partialResult
-                                ui.post { target.onPartialResult(partial) }
-                            }
+                        }, { offset, size -> decode(muted, offset, size) }) { offset, size ->
+                            decode(target, offset, size)
                         }
                     }
                     val result = rec.finalResult
@@ -249,7 +255,7 @@ object Dictation {
                         return@post
                     }
                     try {
-                        fun listener(filtered: Boolean) = object : RecognitionListener {
+                        fun listener(filtered: Boolean, muted: Boolean = false) = object : RecognitionListener {
                             // The microphone also hears the phone reading a reply out. A sentence
                             // that overlaps with that is the phone's own voice and is dropped.
                             var echo = false
@@ -263,7 +269,7 @@ object Dictation {
                             }
 
                             override fun onPartialResult(hypothesis: String?) {
-                                if (mine != session) return
+                                if (mine != session || muted) return
                                 val heard = text(hypothesis, "partial")
                                 if (!filtered && Speaker.recentlySpoke && !barged) {
                                     // In a call the user may talk over a reply (when "Don't listen while
@@ -301,6 +307,7 @@ object Dictation {
                                 barged = false
                                 val wasEcho = own()
                                 val why = when {
+                                    muted -> "heard while speaking"
                                     wasBarge && !wasEcho -> return true
                                     wasEcho -> "heard while speaking"
                                     !filtered && Speaker.recentlySpoke -> "right after speaking"
@@ -308,7 +315,7 @@ object Dictation {
                                     call && confidence(json) < MIN_CONFIDENCE -> "unsure (%.2f)".format(confidence(json))
                                     else -> return true
                                 }
-                                if (call) CrashLog.note("call dropped ${t.split(' ').size} words: $why")
+                                if (call) cb.onDropped(t, why)
                                 return false
                             }
 
@@ -319,7 +326,7 @@ object Dictation {
                             override fun onTimeout() {}
                         }
                         if (call) {
-                            mic = Mic(rec, listener(false), listener(true)) { if (mine == session) cb.onListening() }.also { it.start() }
+                            mic = Mic(rec, listener(false), listener(true), listener(true, muted = true)) { if (mine == session) cb.onListening() }.also { it.start() }
                         } else {
                             val svc = SpeechService(rec, 16000f)
                             service = svc

@@ -46,10 +46,10 @@ class App : Application() {
         TmuxLink.busyHook = { busy -> ui.post { KeepAliveService.hold(busy) } }
         TmuxLink.alertSink = { host, alert -> ui.post { postAlert(host, alert) } }
         Speaker.init(this)
-        TmuxLink.speakSink = { text ->
+        TmuxLink.speakSink = { line ->
             ui.post {
-                CrashLog.note("speak (screen ${if (Call.screenVisible) "visible" else "away"}, call ${Call.on}): ${text.take(30)}")
-                Speaker.say(text)
+                CrashLog.note("speak (screen ${if (Call.screenVisible) "visible" else "away"}, call ${Call.on}): ${line.text.take(30)}")
+                Speaker.say(line.text, source = "${line.stamp}/${line.sessionId}")
             }
         }
     }

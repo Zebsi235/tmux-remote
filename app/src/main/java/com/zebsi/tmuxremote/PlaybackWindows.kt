@@ -46,7 +46,10 @@ internal class PlaybackWindows {
 internal class CallAudioGate {
     private var muted = false
 
-    fun read(count: Int, ranges: List<IntRange>, onMute: () -> Unit, onOpen: () -> Unit, accept: (Int, Int) -> Unit) {
+    fun read(
+        count: Int, ranges: List<IntRange>, onMute: () -> Unit, onOpen: () -> Unit,
+        discarded: (Int, Int) -> Unit = { _, _ -> }, accept: (Int, Int) -> Unit
+    ) {
         fun clean(offset: Int, size: Int) {
             if (muted) onOpen()
             muted = false
@@ -57,6 +60,8 @@ internal class CallAudioGate {
             if (offset < range.first) clean(offset, range.first - offset)
             if (!muted) onMute()
             muted = true
+            val start = maxOf(offset, range.first)
+            if (start <= range.last) discarded(start, range.last + 1 - start)
             offset = maxOf(offset, range.last + 1)
         }
         if (offset < count) clean(offset, count - offset)

@@ -80,6 +80,7 @@ class TmuxScriptsTest {
         val two = "1\t\$3\tTests pass. Shall I push?\n2\t\$4\tGrüße\n"
         val r = TmuxScripts.parseSay("Z\t999\n" + two + "3\t\$3\thalf", 40)
         assertEquals(listOf("\$3", "\$4"), r.said.map { it.sessionId })
+        assertEquals(listOf("1", "2"), r.said.map { it.stamp })
         assertEquals("Tests pass. Shall I push?", r.said[0].text)
         assertEquals(40L + two.toByteArray().size, r.offset)
         // Nothing new, and a log that got shorter (rewritten on the host).

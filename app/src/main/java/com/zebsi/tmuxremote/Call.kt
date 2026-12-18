@@ -15,6 +15,10 @@ object Call {
     private val ui = Handler(Looper.getMainLooper())
     private var app: Context? = null
     private var turnedSpeakOn = false
+    private var input: TmuxLink.CallInput? = null
+    private var callNumber = 0
+    var lastOutcome = ""
+        private set
     private var unsent = false
     private var unsentWords = 0
 
@@ -53,6 +57,9 @@ object Call {
         if (!CallService.start(a, hostId, title)) return false
         CrashLog.note("call started with $title")
         app = a
+        callNumber++
+        input = null
+        lastOutcome = ""
         on = true
         name = title
         unsent = false
@@ -75,6 +82,7 @@ object Call {
         if (!on) return
         CrashLog.note("call ended (screen ${if (screenVisible) "visible" else "away"})")
         on = false
+        input = null
         ui.removeCallbacks(autoSend)
         unsent = false
         unsentWords = 0
@@ -97,8 +105,9 @@ object Call {
         if (unsent) {
             unsent = false
             unsentWords = 0
-            TmuxLink.type("\u0015") // Ctrl-U: clear the input line
-            Speaker.ack()
+            input?.write("\u0015") // Ctrl-U: clear the input line
+            input = null
+            dropped("", "cancelled")
         }
         status = "Thrown away. Listening…"
     }
@@ -106,10 +115,33 @@ object Call {
     private fun send() {
         unsent = false
         unsentWords = 0
-        TmuxLink.type("\r")
-        Speaker.ack()
-        CrashLog.note("call sent a message (screen ${if (screenVisible) "visible" else "away"})")
-        status = "Sent. Waiting for the reply…"
+        val writer = input ?: TmuxLink.callInput()
+        input = null
+        val mine = callNumber
+        writer.write("\r") { success ->
+            if (!on || mine != callNumber) return@write
+            if (success) {
+                Speaker.callFeedback(sent = true)
+                CrashLog.note("call sent a message (screen ${if (screenVisible) "visible" else "away"})")
+                lastOutcome = "Sent"
+                status = "Sent. Waiting for the reply…"
+            } else dropped("", "connection lost")
+        }
+    }
+
+    private fun dropped(text: String, reason: String) {
+        val count = if (text.isEmpty()) 0 else text.split(' ').size
+        CrashLog.note("call dropped $count words: $reason")
+        Speaker.callFeedback(sent = false)
+        val note = if (text.isEmpty()) "Dropped — $reason" else "Dropped — $reason: ${text.take(80)}"
+        lastOutcome = note
+        onChange?.invoke()
+        app?.let { android.widget.Toast.makeText(it, note, android.widget.Toast.LENGTH_SHORT).show() }
+    }
+
+    private fun scheduleSend() {
+        ui.removeCallbacks(autoSend)
+        if (unsent) ui.postDelayed(autoSend, if (unsentWords < 3) SEND_AFTER_MS + 2000 else SEND_AFTER_MS)
     }
 
     private val heard = object : Dictation.Callback {
@@ -131,11 +163,15 @@ object Call {
                 return
             }
             // A cough or a rustle comes out as one small word: not worth typing, let alone sending.
-            if (isNoise(text)) return
+            if (isNoise(text)) {
+                onDropped(text, "short noise")
+                return
+            }
             val (words, send) = splitSend(text)
             ui.removeCallbacks(autoSend)
             if (words.isNotEmpty()) {
-                TmuxLink.type("$words ")
+                val writer = input ?: TmuxLink.callInput().also { input = it }
+                writer.write("$words ")
                 unsent = true
                 unsentWords += words.split(" ").size
             }
@@ -144,9 +180,15 @@ object Call {
             } else if (unsent) {
                 // Nobody says "send" in a talk: a pause sends. A word or two may be the start of a
                 // sentence with a thinking pause after it, so that waits longer.
-                ui.postDelayed(autoSend, if (unsentWords < 3) SEND_AFTER_MS + 2000 else SEND_AFTER_MS)
+                scheduleSend()
                 status = "Sending in a moment…"
             }
+        }
+
+        override fun onDropped(text: String, reason: String) {
+            if (!on) return
+            dropped(text, reason)
+            scheduleSend()
         }
 
         override fun onListening() {

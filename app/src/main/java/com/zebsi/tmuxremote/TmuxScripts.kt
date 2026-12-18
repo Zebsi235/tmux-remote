@@ -63,7 +63,7 @@ object TmuxScripts {
     /** The phone stopped listening to the client's session. */
     fun sayOff(tty: String) = clientSid(tty) + "tmux set-option -t \"\$sid\" -u @tmuxremote_voice"
 
-    class Said(val sessionId: String, val text: String)
+    class Said(val stamp: String, val sessionId: String, val text: String)
     class SayResult(val offset: Long, val said: List<Said>)
 
     /** Reads the answer of [sayPoll]. Only complete lines count; the offset moves past them. */
@@ -78,7 +78,7 @@ object TmuxScripts {
         val whole = body.substring(0, end + 1)
         val said = whole.lines().mapNotNull { line ->
             val f = line.split('\t', limit = 3)
-            if (f.size == 3 && f[2].isNotBlank()) Said(f[1], f[2].trim()) else null
+            if (f.size == 3 && f[2].isNotBlank()) Said(f[0], f[1], f[2].trim()) else null
         }
         return SayResult(offset + whole.toByteArray(Charsets.UTF_8).size, said)
     }
