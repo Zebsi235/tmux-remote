@@ -110,6 +110,7 @@ object TmuxLink {
     @Volatile private var lastStatus: String? = null
     @Volatile private var hostKeyDeclined = false
     @Volatile private var unreadable = false
+    private var uploadTick = 0 // link thread
 
     private val scrollPending = AtomicInteger(0)
     private val scrollBusy = AtomicBoolean(false)
@@ -133,6 +134,7 @@ object TmuxLink {
     @Volatile var replySink: ((TmuxScripts.Said, Boolean) -> Unit)? = null
     // Where we are in this host's say log. Belongs to the host: reset when another one is opened.
     @Volatile private var sayCursor = TmuxScripts.SayCursor()
+    private val cursorLock = Any()
 
     /** The tmux session id a running call listens to and submits to; null without a call. */
     @Volatile var callTarget: String? = null
@@ -197,7 +199,7 @@ object TmuxLink {
         } else {
             if (host != null && host?.id != h.id) endCall("Another host was opened.")
             host = h
-            sayCursor = TmuxScripts.SayCursor()
+            synchronized(cursorLock) { sayCursor = TmuxScripts.SayCursor() }
             if (wantSession.isBlank()) wantSession = h.lastSession
             state = TmuxState.EMPTY
             tracker.clear()
@@ -231,6 +233,8 @@ object TmuxLink {
 
     /** A call ends with the link: it must not go on listening with nowhere to send. */
     private fun endCall(reason: String) {
+        // At once, not only with the call: a poll on the next host must not use this target.
+        callTarget = null
         ui.post { Call.linkEnded(reason) }
     }
 
@@ -246,7 +250,7 @@ object TmuxLink {
         tty = ""
         wantSession = ""
         state = TmuxState.EMPTY
-        sayCursor = TmuxScripts.SayCursor()
+        synchronized(cursorLock) { sayCursor = TmuxScripts.SayCursor() }
         tracker.clear()
         keepAliveHook?.invoke(false)
         busyHook?.invoke(false)
@@ -519,6 +523,16 @@ object TmuxLink {
         transport.write(b, 0, b.size)
     }
 
+    /** Asks tmux where a call on [sessionId] goes right now (main thread callback; null: not known). */
+    fun resolveCallTarget(sessionId: String, done: (Triple<String, String, String>?) -> Unit) {
+        val c = conn
+        if (c == null || main == null) { ui.post { done(null) }; return }
+        ctl.execute {
+            val t = runCatching { TmuxScripts.parseCallTarget(exec(c, TmuxScripts.callTarget(sessionId)).out) }.getOrNull()
+            ui.post { done(t) }
+        }
+    }
+
     /** True while the link can run commands. */
     val connected: Boolean get() = conn != null && main != null
 
@@ -526,7 +540,7 @@ object TmuxLink {
      * A call's whole message, typed into its own pane on its own host and sent with Enter, on
      * the control channel: what the terminal on the phone shows does not matter. Main thread callback.
      */
-    fun submit(hostId: String, sessionId: String, paneId: String, text: String, done: (Submit) -> Unit) {
+    fun submit(hostId: String, sessionId: String, created: String, paneId: String, text: String, done: (Submit) -> Unit) {
         if (host?.id != hostId) { ui.post { done(Submit.OTHER_HOST) }; return }
         val c = conn
         if (c == null || main == null) { ui.post { done(Submit.NO_LINK) }; return }
@@ -534,7 +548,7 @@ object TmuxLink {
         ctl.execute {
             val result = try {
                 if (g != gen || conn !== c) Submit.NO_LINK
-                else when (exec(c, TmuxScripts.submit(sessionId, paneId, text)).status) {
+                else when (exec(c, TmuxScripts.submit(sessionId, created, paneId, text)).status) {
                     0 -> Submit.SENT
                     3 -> Submit.PANE_GONE
                     else -> Submit.FAILED
@@ -660,15 +674,19 @@ object TmuxLink {
             if (Store.speakReplies && (target != null || tty.isNotEmpty())) {
                 val cursor = sayCursor
                 val said = exec(c, TmuxScripts.sayPoll(tty, target, cursor))
-                if (g == gen && said.status == 0 && cursor === sayCursor) {
-                    val res = TmuxScripts.parseSay(said.out, cursor)
-                    sayCursor = res.cursor
+                val res = TmuxScripts.parseSay(said.out, cursor)
+                val taken = g == gen && said.status == 0 && synchronized(cursorLock) {
+                    // Not when the cursor was reset meanwhile (call start, host change).
+                    (cursor === sayCursor).also { if (it) sayCursor = res.cursor }
+                }
+                if (taken) {
                     val listened = target ?: st.currentId
                     res.history.lastOrNull { it.sessionId == listened }?.let { replySink?.invoke(it, false) }
                     for (line in res.said) if (line.sessionId == listened) replySink?.invoke(line, true)
                 }
             }
-            host?.let { h -> CrashLog.upload(h.id) { script -> exec(c, script).status == 0 } }
+            // Diagnostics: every sixth poll (about 15 s), one file at most, so a message to send waits little.
+            if (++uploadTick % 6 == 0) host?.let { h -> CrashLog.upload(h.id) { script -> exec(c, script).status == 0 } }
         } catch (e: Exception) {
             lost(g)
         }
@@ -676,7 +694,7 @@ object TmuxLink {
 
     /** "Speak replies" was switched. Starts at the end of the log, so nothing old is read out. */
     fun speakingChanged(on: Boolean) {
-        sayCursor = TmuxScripts.SayCursor()
+        synchronized(cursorLock) { sayCursor = TmuxScripts.SayCursor() }
         keepAliveHook?.invoke(keepAlive)
         if (!keepAlive) busyHook?.invoke(false)
         if (on) pollSoon() else if (hasTty) command(TmuxScripts.sayOff(tty))
@@ -689,7 +707,7 @@ object TmuxLink {
     fun callTargetChanged(sessionId: String?) {
         val old = callTarget
         callTarget = sessionId
-        sayCursor = TmuxScripts.SayCursor()
+        synchronized(cursorLock) { sayCursor = TmuxScripts.SayCursor() }
         if (old != null && old != sessionId && conn != null) command(TmuxScripts.sayOff(tty, old))
         pollSoon()
     }

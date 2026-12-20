@@ -131,7 +131,8 @@ object TmuxScripts {
             offset = bytes
             val at = if (cursor.lastLine.isEmpty()) -1 else lines.lastIndexOf(cursor.lastLine)
             fresh = if (at >= 0) lines.drop(at + 1) else {
-                val since = parseLine(cursor.lastLine)?.stamp?.toLongOrNull() ?: Long.MAX_VALUE
+                // Nothing read before (the log did not exist at the first look): all is new.
+                val since = if (cursor.lastLine.isEmpty()) Long.MIN_VALUE else parseLine(cursor.lastLine)?.stamp?.toLongOrNull() ?: Long.MAX_VALUE
                 lines.filter { (parseLine(it)?.stamp?.toLongOrNull() ?: -1) >= since }.takeLast(3)
             }
         } else {
@@ -144,14 +145,26 @@ object TmuxScripts {
     }
 
     /**
+     * Where a call goes, asked from tmux at the moment it starts: the session's id, when it was
+     * made (ids repeat after a tmux server restart, this does not) and its active pane now.
+     */
+    fun callTarget(sessionId: String) = "tmux display-message -p -t ${q(sessionId)} '#{session_id} #{session_created} #{pane_id}'"
+
+    /** The answer of [callTarget]: (session id, created, pane id), or null. */
+    fun parseCallTarget(out: String): Triple<String, String, String>? {
+        val f = out.trim().split(' ')
+        return if (f.size == 3 && f[0].startsWith("$") && f[2].startsWith("%") && f[1].isNotEmpty()) Triple(f[0], f[1], f[2]) else null
+    }
+
+    /**
      * Types a call's message into its own pane and presses Enter, whatever the terminal on the
      * phone shows. Exits 3 without typing when the pane is gone or no longer in [sessionId].
      * The short pause keeps programs that tell typing from pasting by speed from taking Enter
      * as part of the text.
      */
-    fun submit(sessionId: String, paneId: String, text: String) =
-        "p=${q(paneId)}; s=${q(sessionId)}; " +
-            "tmux list-panes -a -F '#{pane_id} #{session_id}' | grep -qxF \"\$p \$s\" || exit 3; " +
+    fun submit(sessionId: String, created: String, paneId: String, text: String) =
+        "p=${q(paneId)}; s=${q(sessionId)}; c=${q(created)}; " +
+            "tmux list-panes -a -F '#{pane_id} #{session_id} #{session_created}' | grep -qxF \"\$p \$s \$c\" || exit 3; " +
             "tmux send-keys -t \"\$p\" -l -- ${q(text)} && sleep 0.3 && tmux send-keys -t \"\$p\" Enter"
 
     fun cancelCopyMode(tty: String) = clientSid(tty) + "tmux send-keys -t \"\$sid:\" -X cancel"

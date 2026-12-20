@@ -229,6 +229,7 @@ object Speaker {
             worker.execute {
                 var first = -1L
                 val played = AtomicInteger()
+                val piecesDone = AtomicInteger() // pieces fully said
                 try {
                     if (mine != epoch) return@execute
                     if (voiceBroken) {
@@ -238,14 +239,15 @@ object Speaker {
                     // The library reads the text as plain UTF-8, which Java does not hand over for
                     // signs beyond the basic plane (emoji), and it has nothing to say without a letter.
                     val plain = text.filter { !it.isSurrogate() && !it.isISOControl() }
-                    if (plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine, label, played)
+                    if (plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine, label, played, piecesDone)
                 } catch (e: Throwable) {
                     Log.w(TAG, "packed voice failed", e)
                     voiceBroken = true
                     // Never the whole line again after part of it was heard: that is what sounds
-                    // like two voices or a stutter. Only a line that did not start goes to the phone.
-                    CrashLog.note("packed voice failed after ${played.get()} pieces: $e")
-                    if (played.get() == 0 && mine == epoch) runCatching { sayWithPhoneAndWait(ctx, line, mine) }
+                    // like two voices or a stutter. The phone says only the pieces not said yet.
+                    CrashLog.note("packed voice failed after ${played.get()} chunks, ${piecesDone.get()} pieces: $e")
+                    val rest = if (played.get() == 0) text else speechPieces(text).drop(piecesDone.get() + 1).joinToString(" ")
+                    if (rest.isNotBlank() && mine == epoch) runCatching { sayWithPhoneAndWait(ctx, Line(rest, line.label), mine) }
                 } finally {
                     pending.decrementAndGet()
                     ui.post { if (!isSpeaking) releaseSoon() }
@@ -282,7 +284,7 @@ object Speaker {
     }
 
     /** Worker thread: sound is made sentence by sentence and played as it comes. Returns ms to the first sound. */
-    private fun speakPacked(ctx: Context, text: String, mine: Int, label: String, played: AtomicInteger): Long {
+    private fun speakPacked(ctx: Context, text: String, mine: Int, label: String, played: AtomicInteger, done: AtomicInteger): Long {
         val t0 = SystemClock.elapsedRealtime()
         val engine = voice ?: loadVoice(ctx).also { voice = it }
         val rate = engine.sampleRate()
@@ -351,6 +353,7 @@ object Speaker {
             for (piece in speechPieces(text)) {
                 if (mine != epoch) break
                 engine.generateWithCallback(piece, 0, 1.0f, play)
+                done.incrementAndGet()
             }
         } finally {
             track = null
@@ -378,6 +381,7 @@ object Speaker {
     }
 
     private fun sayWithPhone(ctx: Context, line: Line, id: String? = null) {
+        lastRoute = null // the phone's engine plays where Android puts it; the packed voice's route says nothing about it
         val entry = Line(line.text, line.label, id)
         if (tts == null) {
             waiting.add(entry)

@@ -123,7 +123,7 @@ class TmuxScriptsTest {
         assertTrue(TmuxScripts.sayPoll("/dev/pts/1", null, c).contains("tail -c +41 "))
         assertTrue(TmuxScripts.sayPoll("/dev/pts/1", "\$5", c).startsWith("sid='\$5'; "))
         assertTrue(TmuxScripts.sayPoll("/dev/pts/1", null, TmuxScripts.SayCursor()).contains("tail -n 30"))
-        val s = TmuxScripts.submit("\$1", "%3", "it's -n \$HOME")
+        val s = TmuxScripts.submit("\$1", "1766", "%3", "it's -n \$HOME")
         assertTrue(s.contains("send-keys -t \"\$p\" -l -- 'it'\\''s -n \$HOME'"))
     }
 
@@ -134,7 +134,7 @@ class TmuxScriptsTest {
             TmuxScripts.PROBE, TmuxScripts.LIST_NAMES, TmuxScripts.STATE, TmuxScripts.attach("a b"),
             TmuxScripts.switchTo(tty, "\$1"), TmuxScripts.newSession(tty, ""), TmuxScripts.newSession(tty, "x y"),
             TmuxScripts.rename("\$1", "n"), TmuxScripts.kill("\$1"), TmuxScripts.switchThenKill(tty, "\$1", "\$2"),
-            TmuxScripts.newWindow(tty), TmuxScripts.cancelCopyMode(tty), TmuxScripts.sayPoll(tty, null, TmuxScripts.SayCursor()), TmuxScripts.sayPoll(tty, "\$2", TmuxScripts.SayCursor(120, "9")), TmuxScripts.sayOff(tty), TmuxScripts.sayOff(tty, "\$2"), TmuxScripts.submit("\$1", "%2", "x'y"), TmuxScripts.scroll(tty, -3), TmuxScripts.scroll(tty, 3),
+            TmuxScripts.newWindow(tty), TmuxScripts.cancelCopyMode(tty), TmuxScripts.sayPoll(tty, null, TmuxScripts.SayCursor()), TmuxScripts.sayPoll(tty, "\$2", TmuxScripts.SayCursor(120, "9")), TmuxScripts.sayOff(tty), TmuxScripts.sayOff(tty, "\$2"), TmuxScripts.submit("\$1", "1766", "%2", "x'y"), TmuxScripts.callTarget("\$1"), TmuxScripts.scroll(tty, -3), TmuxScripts.scroll(tty, 3),
         )
         for (s in scripts) {
             val p = ProcessBuilder("sh", "-n", "-c", s).redirectErrorStream(true).start()

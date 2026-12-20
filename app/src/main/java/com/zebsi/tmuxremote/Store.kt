@@ -143,6 +143,11 @@ object Store {
         get() = prefs.getLong("exitSeen", 0L)
         set(v) = prefs.edit().putLong("exitSeen", v).apply()
 
+    /** The host diagnostics not bound to a host may go to: the host of the last call (the owner's station). */
+    var diagHostId: String
+        get() = prefs.getString("diagHost", "") ?: ""
+        set(v) = prefs.edit().putString("diagHost", v).apply()
+
     /** Read out the short spoken line of each reply in the session on screen. */
     var speakReplies: Boolean
         get() = prefs.getBoolean("speakReplies", false)

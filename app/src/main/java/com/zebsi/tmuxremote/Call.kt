@@ -25,6 +25,7 @@ object Call {
     var sessionId = ""
         private set
     private var paneId = ""
+    private var created = "" // when the session was made: ids repeat after a tmux server restart
 
     var on = false
         private set
@@ -87,12 +88,17 @@ object Call {
 
     private fun changed() = onChange?.invoke()
 
+    /** Diary notes of a call belong to the call's host, whatever is open when they are written. */
+    private fun note(what: String) = CrashLog.note(what, hostId.ifEmpty { null })
+
     // Never send while a reply is still sounding, while the user is still talking or while the
     // link is down: wait and try again. The draft stays on the phone meanwhile.
     private val autoSend: Runnable = object : Runnable {
         override fun run() {
+            timerSet = false
             if (!on || draft.isEmpty() || sending) return
             if (Speaker.recentlySpoke || draft.partial.isNotEmpty() || !TmuxLink.connected) {
+                timerSet = true
                 ui.postDelayed(this, 1000)
                 changed()
             } else send()
@@ -124,16 +130,18 @@ object Call {
      * bound to [sessionId] and its active pane on [hostId] now; it never follows the terminal to
      * another session. Returns an error text, or null when the call runs.
      */
-    fun start(ctx: Context, hostId: String, sessionId: String, paneId: String, title: String): String? {
+    fun start(ctx: Context, hostId: String, sessionId: String, created: String, paneId: String, title: String): String? {
         if (on) return null
         val a = ctx.applicationContext
         if (!CallService.start(a, hostId, title)) return "Android did not let the call start."
-        CrashLog.note("call started with $title ($sessionId $paneId)")
+        CrashLog.note("call started with $title ($sessionId $paneId)", hostId)
         app = a
         callNumber++
         this.hostId = hostId
         this.sessionId = sessionId
+        this.created = created
         this.paneId = paneId
+        Store.diagHostId = hostId
         draft.clear()
         lastOutcome = ""
         lastSent = ""
@@ -169,11 +177,11 @@ object Call {
     /** Hang up: everything the call started stops, what was not sent is thrown away. */
     fun end() {
         if (!on) return
-        CrashLog.note("call ended (screen ${if (screenVisible) "visible" else "away"}, ${draft.words} unsent words discarded)")
+        note("call ended (screen ${if (screenVisible) "visible" else "away"}, ${draft.words} unsent words discarded)")
         on = false
         ready = false
         sending = false
-        ui.removeCallbacks(autoSend)
+        ui.removeCallbacks(autoSend); timerSet = false
         ui.removeCallbacks(watcher)
         draft.clear()
         Dictation.stop()
@@ -192,11 +200,15 @@ object Call {
     /** The call ends for a reason the user did not choose: say so on screen and with a cue that outlasts the call. */
     private fun endBecause(reason: String) {
         if (!on) return
-        CrashLog.note("call ends: $reason")
+        note("call ends: $reason")
         end()
         endReason = reason
         Speaker.callFeedback(sent = false, long = true)
-        app?.let { android.widget.Toast.makeText(it, "Call ended: $reason", android.widget.Toast.LENGTH_LONG).show() }
+        app?.let {
+            android.widget.Toast.makeText(it, "Call ended: $reason", android.widget.Toast.LENGTH_LONG).show()
+            // Seen later too when the screen was off: a notification that stays until read.
+            App.callEnded(it, hostId, name, reason)
+        }
         changed()
     }
 
@@ -210,7 +222,7 @@ object Call {
     /** Throw away what was said and not yet sent. Nothing at the terminal's prompt is touched. */
     fun cancelUnsent() {
         if (!on) return
-        ui.removeCallbacks(autoSend)
+        ui.removeCallbacks(autoSend); timerSet = false
         if (!draft.isEmpty()) {
             val words = draft.text
             draft.clear()
@@ -232,13 +244,15 @@ object Call {
         sending = true
         changed()
         val mine = callNumber
-        TmuxLink.submit(hostId, sessionId, paneId, text) { result ->
+        TmuxLink.submit(hostId, sessionId, created, paneId, text) { result ->
             if (!on || mine != callNumber) return@submit
             sending = false
+            // Words said while this was on its way wait for their own pause.
+            ui.post { rearm() }
             when (result) {
                 Submit.SENT -> {
                     Speaker.callFeedback(sent = true)
-                    CrashLog.note("call sent ${text.split(' ').size} words (screen ${if (screenVisible) "visible" else "away"})")
+                    note("call sent ${text.split(' ').size} words (screen ${if (screenVisible) "visible" else "away"})")
                     lastSent = text
                     lastOutcome = "Sent"
                 }
@@ -247,6 +261,7 @@ object Call {
                     draft.restore(text)
                     lastOutcome = "Not sent yet — reconnecting"
                     ui.removeCallbacks(autoSend)
+                    timerSet = true
                     ui.postDelayed(autoSend, 1500)
                 }
                 Submit.PANE_GONE -> {
@@ -266,24 +281,35 @@ object Call {
 
     private fun dropped(text: String, reason: String) {
         val count = if (text.isEmpty()) 0 else text.split(' ').size
-        CrashLog.note("call dropped $count words: $reason")
+        note("call dropped $count words: $reason")
         Speaker.callFeedback(sent = false)
         lastOutcome = if (text.isEmpty()) "Dropped — $reason" else "Dropped — $reason: ${text.take(80)}"
         changed()
     }
 
-    /** Re-arm the pause timer when it is wanted and not running; stop it while the user talks. */
+    private var timerSet = false
+
+    /** Start the pause countdown again when it is wanted (something to send, nobody talking); else stop it. */
     private fun rearm() {
         ui.removeCallbacks(autoSend)
-        if (on && draft.timerWanted() && !sending) ui.postDelayed(autoSend, draft.pauseMs(SEND_AFTER_MS))
+        timerSet = on && draft.timerWanted() && !sending
+        if (timerSet) ui.postDelayed(autoSend, draft.pauseMs(SEND_AFTER_MS))
+    }
+
+    /** After an event that is not the user's speech: a running countdown goes on, a missing one starts. */
+    private fun keepArmed() {
+        if (!timerSet) rearm()
     }
 
     private val heard = object : Dictation.Callback {
         override fun onPartial(text: String) {
-            if (!on) return
+            if (!on || text == draft.partial) return
+            val wasTalking = draft.partial.isNotEmpty()
             draft.partial = text
-            // Still talking: wait with sending. A guess withdrawn to nothing re-arms the pause.
-            rearm()
+            // The recogniser reports a guess for every tenth of a second, also an empty one in
+            // silence: only starting to talk stops the pause timer, and only a guess withdrawn
+            // to nothing starts it again.
+            if (wasTalking != text.isNotEmpty()) rearm()
             changed()
         }
 
@@ -293,10 +319,14 @@ object Call {
                 CallDraft.Heard.HANG_UP -> { end(); return }
                 CallDraft.Heard.CANCEL -> { ui.removeCallbacks(autoSend); lastOutcome = "Thrown away"; Speaker.callFeedback(sent = false) }
                 // A cough or a rustle comes out as one small word: not worth sending.
-                CallDraft.Heard.NOISE -> CrashLog.note("call ignored a noise word")
-                CallDraft.Heard.MISHEARD -> { lastOutcome = "Not sure I heard \"send\" — say it again"; CrashLog.note("call ignored a lone \"$text\"") }
+                CallDraft.Heard.NOISE -> note("call ignored a noise word")
+                CallDraft.Heard.MISHEARD -> { lastOutcome = "Not sure I heard \"send\" — say it again"; note("call ignored a lone \"$text\"") }
                 CallDraft.Heard.NOTHING_TO_SEND -> lastOutcome = "Nothing to send yet"
-                CallDraft.Heard.SEND -> { ui.removeCallbacks(autoSend); send(); return }
+                CallDraft.Heard.SEND -> {
+                    ui.removeCallbacks(autoSend)
+                    // One message on its way at a time; these words follow after it.
+                    if (!sending) { send(); return }
+                }
                 // Nobody says "send" in a talk: a pause sends.
                 CallDraft.Heard.ADDED -> { lastSent = ""; lastOutcome = "" }
             }
@@ -314,13 +344,21 @@ object Call {
         override fun onDropped(text: String, reason: String) {
             if (!on) return
             dropped(text, reason)
-            rearm()
+            keepArmed()
+        }
+
+        override fun onIgnored(text: String, reason: String) {
+            if (!on) return
+            note("call ignored \"$text\": $reason")
+            lastOutcome = "Ignored a stray word: $text"
+            keepArmed()
+            changed()
         }
 
         override fun onPausedSpeech(text: String) {
             if (!on) return
             // Could be the phone's own voice: no buzz, no claim whose words these were.
-            CrashLog.note("call: ${text.split(' ').size} words while the mic was paused")
+            note("call: ${text.split(' ').size} words while the mic was paused")
             lastOutcome = "Mic was paused while I spoke — say it again if it was you"
             changed()
         }
@@ -332,7 +370,7 @@ object Call {
 
         override fun onError(message: String) {
             if (!on) return
-            CrashLog.note("call microphone error: $message")
+            note("call microphone error: $message")
             endBecause("The microphone stopped.")
         }
     }

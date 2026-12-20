@@ -47,11 +47,12 @@ class App : Application() {
         TmuxLink.alertSink = { host, alert -> ui.post { postAlert(host, alert) } }
         Speaker.init(this)
         TmuxLink.replySink = { line, speak ->
+            val from = TmuxLink.hostId // the reply's host, not whichever is open when this runs
             ui.post {
                 // A call shows the newest reply of its session as text, also one from before it began.
                 if (Call.on && line.sessionId == Call.sessionId) Call.reply(line.text, speak)
                 if (speak) {
-                    CrashLog.note("speak (screen ${if (Call.screenVisible) "visible" else "away"}, call ${Call.on}): ${line.text.take(30)}")
+                    CrashLog.note("speak (screen ${if (Call.screenVisible) "visible" else "away"}, call ${Call.on}): ${line.text.take(30)}", from)
                     Speaker.say(line.text, source = "${line.stamp}/${line.sessionId}")
                 }
             }
@@ -81,6 +82,22 @@ class App : Application() {
     }
 
     companion object {
+        /** A call ended by itself: a notification that stays, for when the screen was off. */
+        fun callEnded(ctx: Context, hostId: String, name: String, reason: String) {
+            val open = Intent(ctx, TerminalActivity::class.java)
+                .putExtra("host", hostId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            val n = Notification.Builder(ctx, CH_ALERT)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("Call with $name ended")
+                .setContentText(reason)
+                .setAutoCancel(true)
+                .setContentIntent(PendingIntent.getActivity(ctx, 5, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+                .build()
+            runCatching { ctx.getSystemService(NotificationManager::class.java).notify(CALL_ENDED_ID, n) }
+        }
+
+        const val CALL_ENDED_ID = 3
         const val CH_KEEP = "keepalive"
         const val CH_ALERT = "alerts"
         const val CH_CALL = "call"

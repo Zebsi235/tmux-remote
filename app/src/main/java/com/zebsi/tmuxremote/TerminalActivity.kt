@@ -720,21 +720,27 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         // A call has its own microphone (it takes the phone's own voice out): end plain dictation first.
         stopDictation()
         Speaker.onProblem = { toast(it) }
-        // The call belongs to the session and pane on screen now, and stays with them.
-        val st = TmuxLink.state
-        val cur = st.current
-        val pane = cur?.let { st.activePane(it.id) }
-        if (TmuxLink.hostId != host.id || cur == null || pane == null) {
+        // The call belongs to the session on screen now and its active pane, asked from tmux
+        // this moment (the polled list may be seconds old), and stays with them.
+        val cur = TmuxLink.state.current
+        if (TmuxLink.hostId != host.id || cur == null) {
             toast("Not connected to a session yet. Try again in a moment.")
             return
         }
-        Call.start(this, host.id, cur.id, pane, cur.name)?.let {
-            toast(it)
-            return
+        TmuxLink.resolveCallTarget(cur.id) { target ->
+            if (isFinishing || Call.on) return@resolveCallTarget
+            if (target == null) {
+                toast("Could not reach the session. Try again in a moment.")
+                return@resolveCallTarget
+            }
+            Call.start(this, host.id, target.first, target.second, target.third, cur.name)?.let {
+                toast(it)
+                return@resolveCallTarget
+            }
+            callHidden = false
+            showCall()
+            toast("Call running. You can switch the screen off or leave the app.")
         }
-        callHidden = false
-        showCall()
-        toast("Call running. You can switch the screen off or leave the app.")
     }
 
     override fun nextDictationLanguage() {

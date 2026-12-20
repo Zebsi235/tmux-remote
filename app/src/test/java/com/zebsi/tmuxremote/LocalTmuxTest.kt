@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Before
@@ -66,17 +67,22 @@ class LocalTmuxTest {
         val st = TmuxScripts.parseState(sh(TmuxScripts.STATE).first, "")
         val call = st.sessions.first { it.name == "call here" }
         val other = st.sessions.first { it.name == "other" }
-        val pane = st.activePane(call.id)!!
-        assertEquals(0, sh(TmuxScripts.submit(call.id, pane, "echo \"it's\" from-the-call")).second)
+        val (sid, created, pane) = TmuxScripts.parseCallTarget(sh(TmuxScripts.callTarget(call.id)).first)!!
+        assertEquals(call.id, sid)
+        assertEquals(st.activePane(call.id), pane)
+        assertEquals(0, sh(TmuxScripts.submit(sid, created, pane, "echo \"it's\" from-the-call")).second)
         Thread.sleep(500)
         val mine = sh("tmux capture-pane -p -t '$pane'").first
         val theirs = sh("tmux capture-pane -p -t '${st.activePane(other.id)}'").first
         assertTrue(mine, mine.contains("\nit's from-the-call"))
         assertFalse(theirs, theirs.contains("from-the-call"))
         // A pane that is not in the call's session, or is gone, gets nothing.
-        assertEquals(3, sh(TmuxScripts.submit(other.id, pane, "echo wrong")).second)
+        assertEquals(3, sh(TmuxScripts.submit(other.id, created, pane, "echo wrong")).second)
+        // Same ids after a tmux server restart, but another session: nothing either.
+        assertEquals(3, sh(TmuxScripts.submit(sid, "1", pane, "echo restarted")).second)
         sh("tmux kill-session -t '${call.id}'")
-        assertEquals(3, sh(TmuxScripts.submit(call.id, pane, "echo late")).second)
+        assertNull(TmuxScripts.parseCallTarget(sh(TmuxScripts.callTarget(call.id)).first))
+        assertEquals(3, sh(TmuxScripts.submit(sid, created, pane, "echo late")).second)
     }
 
     @Test
@@ -89,7 +95,11 @@ class LocalTmuxTest {
             cursor = r.cursor
             return r
         }
-        assertEquals("line 401", poll().history.last().text)
+        log.delete()
+        assertTrue(poll().history.isEmpty()) // no log yet on this host
+        log.writeText((1..401).joinToString("") { "$it\t\$9\tline $it\n" })
+        // The first lines of a log that appeared after the first look are new (at most three).
+        assertEquals(listOf("line 399", "line 400", "line 401"), poll().said.map { it.text })
         log.appendText("402\t\$9\tappended\n")
         assertEquals(listOf("appended"), poll().said.map { it.text })
         // The hook's rotation: a shorter copy with the new reply, under a new file id.

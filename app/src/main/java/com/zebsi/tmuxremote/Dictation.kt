@@ -99,6 +99,9 @@ object Dictation {
          * voice, so they are neither sent nor reported as the user's.
          */
         fun onPausedSpeech(text: String) {}
+
+        /** In a call: one or two words the recogniser was unsure of, most likely noise. Not sent, no cue. */
+        fun onIgnored(text: String, reason: String) {}
     }
 
     /** Loudness of the microphone audio that can become a message, 0..1; 0 while it is paused. Any thread. */
@@ -142,7 +145,12 @@ object Dictation {
         @SuppressLint("MissingPermission")
         private fun open(): AudioRecord? = try {
             val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 3200) * 2)
+            // With "Don't listen while speaking" the phone's voice is cut out by time, so the
+            // source tuned for speech recognition is used: the call processing of
+            // VOICE_COMMUNICATION (echo removal, strong noise suppression) blurs words for the
+            // recogniser, worst in a car. Talking over replies still needs the echo removal.
+            val source = if (Store.halfDuplex) MediaRecorder.AudioSource.VOICE_RECOGNITION else MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            val ar = AudioRecord(source, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 3200) * 2)
             if (ar.state != AudioRecord.STATE_INITIALIZED) {
                 ar.release()
                 null
@@ -166,6 +174,11 @@ object Dictation {
                 fun effects(r: AudioRecord) {
                     runCatching { echo?.release() }
                     runCatching { noise?.release() }
+                    if (Store.halfDuplex) {
+                        echo = null
+                        noise = null
+                        return
+                    }
                     echo = runCatching { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(r.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
                     noise = runCatching { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(r.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
                 }
@@ -310,6 +323,9 @@ object Dictation {
     /** Below this mean word confidence a sentence in a call is taken for noise or music. */
     private const val MIN_CONFIDENCE = 0.55
 
+    /** The same for a "sentence" of one or two words, which noise produces most often. */
+    private const val MIN_SHORT_CONFIDENCE = 0.85
+
     /** Mean word confidence of a result (1 when the recogniser gave none). */
     private fun confidence(json: String?): Double = try {
         val words = JSONObject(json ?: "{}").optJSONArray("result")
@@ -333,7 +349,12 @@ object Dictation {
         thread(name = "speech-load") {
             try {
                 val rec = Recognizer(load(app, lang), 16000f)
-                if (call) rec.setWords(true) // word confidences, see confidence()
+                if (call) {
+                    rec.setWords(true) // word confidences, see confidence()
+                    // Longer pauses inside a sentence: a thinking pause does not cut it in two,
+                    // and the recogniser keeps the whole sentence as context.
+                    runCatching { rec.setEndpointerMode(2) } // LONG
+                }
                 ui.post {
                     if (mine != session) {
                         rec.close()
@@ -408,8 +429,17 @@ object Dictation {
                                     if (call) cb.onPausedSpeech(t)
                                     return false
                                 }
-                                if (call && confidence(json) < MIN_CONFIDENCE) {
-                                    cb.onDropped(t, "unsure (%.2f)".format(confidence(json)))
+                                val conf = confidence(json)
+                                val count = t.split(' ').count { it.isNotEmpty() }
+                                // Road noise comes out as one or two short words ("rome", "see",
+                                // "some"): those need far more certainty than a sentence, and are
+                                // set aside quietly, without the drop cue.
+                                if (call && count <= 2 && conf < MIN_SHORT_CONFIDENCE && !isHangUpWord(t) && !isCancelWord(t)) {
+                                    cb.onIgnored(t, "stray word (%.2f)".format(conf))
+                                    return false
+                                }
+                                if (call && conf < MIN_CONFIDENCE) {
+                                    cb.onDropped(t, "unsure (%.2f)".format(conf))
                                     return false
                                 }
                                 return true

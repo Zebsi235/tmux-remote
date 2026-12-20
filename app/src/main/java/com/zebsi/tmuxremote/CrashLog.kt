@@ -16,7 +16,7 @@ import java.io.File
 object CrashLog {
     private var dir: File? = null
     private var build = ""
-    private val ok = HashMap<String, Boolean>() // host id -> it runs the voice hook (link thread)
+    private var sealedAt = 0L // link thread
 
     fun init(ctx: Context) {
         if ((ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
@@ -63,10 +63,10 @@ object CrashLog {
      * connected at that moment and is only ever sent to that host.
      */
     @Synchronized
-    fun note(what: String) {
+    fun note(what: String, hostId: String? = TmuxLink.hostId) {
         val d = dir ?: return
         runCatching {
-            val hd = hostDir(d, TmuxLink.hostId).apply { mkdirs() }
+            val hd = hostDir(d, hostId).apply { mkdirs() }
             val f = File(hd, "events.txt")
             if (f.length() > 200_000) f.delete()
             if (!f.exists()) f.writeText("${stamp()} diary of build $build\n")
@@ -84,20 +84,23 @@ object CrashLog {
     }
 
     /**
-     * Link thread, after the reply poll: send a few sealed notes to [hostId]. Notes of that host
-     * go there; notes bound to no host (crashes, app start) only to a host that runs the voice
-     * hook (it has ~/.cache/tmuxremote). Each file is written to a part file first and then
-     * moved or appended once, marked done, so a retry after a broken link never doubles it.
+     * Link thread, after the reply poll: send one sealed note to [hostId]. Notes of that host go
+     * there; notes bound to no host (crashes, app start) only to the station, the host of the
+     * last call ([Store.diagHostId]). Each file is written to a part file first and then moved
+     * or appended once, marked done, so a retry after a broken link never doubles it. The diary
+     * is sealed at most once a minute.
      */
     fun upload(hostId: String, run: (String) -> Boolean) {
         val d = dir ?: return
         val dirs = mutableListOf(hostDir(d, hostId))
-        val station = ok.getOrPut(hostId) { run("[ -d \"\$HOME/.cache/tmuxremote\" ]") }
-        if (station) dirs.add(File(d, ANY))
-        var budget = 3
+        if (hostId == Store.diagHostId) dirs.add(File(d, ANY))
+        val now = System.currentTimeMillis()
+        val sealNow = now - sealedAt > 60_000
+        if (sealNow) sealedAt = now
+        var budget = 1
         for (hd in dirs) {
             if (!hd.isDirectory) continue
-            seal(hd)
+            if (sealNow) seal(hd)
             val files = hd.listFiles()?.filter { it.isFile && it.name != "events.txt" }?.sortedBy { it.name } ?: continue
             for (f in files) {
                 if (budget-- <= 0) return
