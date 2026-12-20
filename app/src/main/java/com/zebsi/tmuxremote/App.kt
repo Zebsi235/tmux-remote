@@ -46,10 +46,14 @@ class App : Application() {
         TmuxLink.busyHook = { busy -> ui.post { KeepAliveService.hold(busy) } }
         TmuxLink.alertSink = { host, alert -> ui.post { postAlert(host, alert) } }
         Speaker.init(this)
-        TmuxLink.speakSink = { line ->
+        TmuxLink.replySink = { line, speak ->
             ui.post {
-                CrashLog.note("speak (screen ${if (Call.screenVisible) "visible" else "away"}, call ${Call.on}): ${line.text.take(30)}")
-                Speaker.say(line.text, source = "${line.stamp}/${line.sessionId}")
+                // A call shows the newest reply of its session as text, also one from before it began.
+                if (Call.on && line.sessionId == Call.sessionId) Call.reply(line.text, speak)
+                if (speak) {
+                    CrashLog.note("speak (screen ${if (Call.screenVisible) "visible" else "away"}, call ${Call.on}): ${line.text.take(30)}")
+                    Speaker.say(line.text, source = "${line.stamp}/${line.sessionId}")
+                }
             }
         }
     }
@@ -60,7 +64,7 @@ class App : Application() {
             .putExtra("host", host.id)
             .putExtra("session", alert.sessionName)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-        val id = alertId(alert.sessionName)
+        val id = alertId(host.id, alert.sessionName)
         val (title, text) = when (alert.kind) {
             AlertKind.QUIET -> "${alert.sessionName} is quiet" to "It printed for a while and has now stopped."
             AlertKind.BELL -> "${alert.sessionName} rang the bell" to "Something in this session asks for you."
@@ -80,7 +84,8 @@ class App : Application() {
         const val CH_KEEP = "keepalive"
         const val CH_ALERT = "alerts"
         const val CH_CALL = "call"
-        fun alertId(sessionName: String) = 1000 + (sessionName.hashCode() and 0xFFFF)
+        /** One notification per host and session: two hosts may both have a session called "main". */
+        fun alertId(hostId: String, sessionName: String) = 1000 + ("$hostId/$sessionName".hashCode() and 0xFFFF)
     }
 }
 

@@ -53,7 +53,7 @@ object Speaker {
     // The phone's own engine.
     private var tts: TextToSpeech? = null
     private var ready = false
-    private data class Line(val text: String, val label: String)
+    private data class Line(val text: String, val label: String, val id: String? = null)
     private val waiting = ArrayList<Line>()
 
     /**
@@ -128,15 +128,30 @@ object Speaker {
         return true
     }
 
+    /**
+     * [bluetooth]: where the sound really went, when the player could tell (null: unknown, then
+     * any connected Bluetooth output counts, the safe side). [how]: drained or timeout, for the log.
+     */
     @Synchronized
-    private fun ended(id: String, now: Long = System.nanoTime()) {
+    private fun ended(id: String, now: Long = System.nanoTime(), bluetooth: Boolean? = null, how: String = "") {
         if (!activeIds.remove(id)) return
-        val tailMs = if (onBluetooth()) 900L else 500L
+        val bt = bluetooth ?: onBluetooth()
+        val tailMs = if (bt) 900L else 500L
         playback.end(id, now, tailMs * 1_000_000)
         lastSound = SystemClock.elapsedRealtime()
-        CrashLog.note("speaking end $id at ${now / 1_000_000} ms, tail ${tailMs} ms")
+        CrashLog.note("speaking end $id at ${now / 1_000_000} ms, tail ${tailMs} ms${if (how.isEmpty()) "" else ", $how"}")
         ui.post { releaseSoon() }
     }
+
+    // The output the packed voice last played on (null until it played once). Used instead of
+    // "some Bluetooth device is connected", which is also true for a car that is not playing.
+    @Volatile private var lastRoute: Int? = null
+
+    private fun isBluetooth(type: Int) = type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+        (android.os.Build.VERSION.SDK_INT >= 31 && (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+
+    private fun isWired(type: Int) = type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+        type == AudioDeviceInfo.TYPE_USB_HEADSET
 
     /**
      * True when a sentence the microphone took is most likely the reply itself coming back
@@ -185,19 +200,14 @@ object Speaker {
     /** Sound goes out over Bluetooth: it leaves the car's speakers a good while after we wrote it. */
     private fun onBluetooth(): Boolean {
         val am = appContext?.getSystemService(AudioManager::class.java) ?: return false
-        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                (android.os.Build.VERSION.SDK_INT >= 31 && (it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER))
-        }
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { isBluetooth(it.type) }
     }
 
     private fun onHeadset(): Boolean {
+        // Bluetooth is left out: it may be a car, whose speakers the microphone hears well.
+        lastRoute?.let { return isWired(it) }
         val am = appContext?.getSystemService(AudioManager::class.java) ?: return false
-        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
-            // Bluetooth is left out: it may be a car, whose speakers the microphone hears well.
-            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                it.type == AudioDeviceInfo.TYPE_USB_HEADSET
-        }
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { isWired(it.type) }
     }
 
     private fun packed(ctx: Context): Boolean =
@@ -210,21 +220,32 @@ object Speaker {
         val label = if (source == null) "" else " log=${source.take(64)} ${text.take(30)}"
         val line = Line(text, label)
         spoken = (if (isSpeaking) spoken else emptySet()) + words(text)
-        if (Store.speechLang == "en" && !voiceBroken && packed(ctx)) {
+        if (Store.speechLang == "en" && packed(ctx)) {
+            // One queue for both voices: when the packed voice fails, the phone's engine speaks
+            // the following lines on this same worker, one after the other, never on top.
             val mine = epoch
             pending.incrementAndGet()
             takeFocus()
             worker.execute {
                 var first = -1L
+                val played = AtomicInteger()
                 try {
+                    if (mine != epoch) return@execute
+                    if (voiceBroken) {
+                        sayWithPhoneAndWait(ctx, line, mine)
+                        return@execute
+                    }
                     // The library reads the text as plain UTF-8, which Java does not hand over for
                     // signs beyond the basic plane (emoji), and it has nothing to say without a letter.
                     val plain = text.filter { !it.isSurrogate() && !it.isISOControl() }
-                    if (mine == epoch && plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine, label)
+                    if (plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine, label, played)
                 } catch (e: Throwable) {
                     Log.w(TAG, "packed voice failed", e)
                     voiceBroken = true
-                    ui.post { if (mine == epoch) sayWithPhone(ctx, line) }
+                    // Never the whole line again after part of it was heard: that is what sounds
+                    // like two voices or a stutter. Only a line that did not start goes to the phone.
+                    CrashLog.note("packed voice failed after ${played.get()} pieces: $e")
+                    if (played.get() == 0 && mine == epoch) runCatching { sayWithPhoneAndWait(ctx, line, mine) }
                 } finally {
                     pending.decrementAndGet()
                     ui.post { if (!isSpeaking) releaseSoon() }
@@ -234,6 +255,19 @@ object Speaker {
             return
         }
         sayWithPhone(ctx, line)
+    }
+
+    // Phone-engine lines spoken from the worker: their id -> what wakes the worker when done.
+    private val phoneDone = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+
+    /** Worker thread: the phone's engine speaks [line]; returns when it is over (or after a safe time). */
+    private fun sayWithPhoneAndWait(ctx: Context, line: Line, mine: Int) {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val id = "$mine/phone-${sequence.incrementAndGet()}${line.label}"
+        phoneDone[id] = latch
+        ui.post { if (mine == epoch) sayWithPhone(ctx, line, id) else phoneDone.remove(id)?.countDown() }
+        latch.await(15_000L + line.text.length * 120L, java.util.concurrent.TimeUnit.MILLISECONDS)
+        phoneDone.remove(id)
     }
 
     private fun loadVoice(ctx: Context): OfflineTts {
@@ -248,7 +282,7 @@ object Speaker {
     }
 
     /** Worker thread: sound is made sentence by sentence and played as it comes. Returns ms to the first sound. */
-    private fun speakPacked(ctx: Context, text: String, mine: Int, label: String): Long {
+    private fun speakPacked(ctx: Context, text: String, mine: Int, label: String, played: AtomicInteger): Long {
         val t0 = SystemClock.elapsedRealtime()
         val engine = voice ?: loadVoice(ctx).also { voice = it }
         val rate = engine.sampleRate()
@@ -278,6 +312,11 @@ object Speaker {
                         out.play()
                         started(id, mine)
                     }
+                    played.incrementAndGet()
+                    val route = out.routedDevice
+                    route?.let { lastRoute = it.type }
+                    CrashLog.note("speaking route $id: ${route?.type ?: "unknown"} level ${Store.voiceLevel}% rate $rate")
+                    var how = "stopped"
                     try {
                         if (first < 0) first = SystemClock.elapsedRealtime() - t0
                         var written = primed
@@ -295,16 +334,24 @@ object Speaker {
                             if (mine != epoch) return 0
                             check(n == padding.size) { "AudioTrack padding failed ($n)" }
                         }
-                        awaitPresentation(out, written, rate, mine, playStart)
+                        how = if (awaitPresentation(out, written, rate, mine, playStart)) "drained" else "timeout"
                     } finally {
-                        ended(id)
+                        // Where it ended up playing (a car may take over in the middle of a reply).
+                        val now = out.routedDevice?.type
+                        now?.let { lastRoute = it }
+                        ended(id, bluetooth = now?.let { isBluetooth(it) }, how = how)
                         out.pause()
                         out.flush() // also resets the head position for the next chunk
                     }
                     return if (mine == epoch) 1 else 0
                 }
             }
-            engine.generateWithCallback(text, 0, 1.0f, play)
+            // Long sentences are said in shorter pieces: the voice slurs into mumbling on very
+            // long input without a pause in it.
+            for (piece in speechPieces(text)) {
+                if (mine != epoch) break
+                engine.generateWithCallback(piece, 0, 1.0f, play)
+            }
         } finally {
             track = null
             runCatching { out.stop() }
@@ -314,22 +361,26 @@ object Speaker {
         return first
     }
 
-    private fun awaitPresentation(out: AudioTrack, frames: Int, rate: Int, mine: Int, playStart: Long) {
-        // Only the track buffer can remain after a blocking write, even on a long line.
-        val deadline = System.nanoTime() + out.bufferSizeInFrames * 1_000_000_000L / rate + 250_000_000L
+    /** True when the last frame was heard; false when the wait gave up (the rest is then cut). */
+    private fun awaitPresentation(out: AudioTrack, frames: Int, rate: Int, mine: Int, playStart: Long): Boolean {
+        // Only the track buffer can remain after a blocking write, even on a long line. Bluetooth
+        // reports late, so the wait is generous: giving up early cuts off the last words.
+        val deadline = System.nanoTime() + out.bufferSizeInFrames * 1_000_000_000L / rate + 1_500_000_000L
         val ts = android.media.AudioTimestamp()
         while (mine == epoch && System.nanoTime() < deadline) {
             val heard = if (out.getTimestamp(ts) && ts.nanoTime >= playStart && ts.framePosition <= out.bufferSizeInFrames.coerceAtLeast(frames)) {
                 ts.framePosition + (System.nanoTime() - ts.nanoTime) * rate / 1_000_000_000L
             } else out.playbackHeadPosition.toLong() and 0xffffffffL
-            if (heard >= frames) return
+            if (heard >= frames) return true
             Thread.sleep(10)
         }
+        return mine != epoch
     }
 
-    private fun sayWithPhone(ctx: Context, line: Line) {
+    private fun sayWithPhone(ctx: Context, line: Line, id: String? = null) {
+        val entry = Line(line.text, line.label, id)
         if (tts == null) {
-            waiting.add(line)
+            waiting.add(entry)
             tts = TextToSpeech(ctx) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     ready = true
@@ -339,10 +390,10 @@ object Speaker {
                             val generation = id?.substringBefore('/')?.toIntOrNull() ?: return
                             started(id, generation)
                         }
-                        override fun onDone(id: String?) { id?.let { ended(it) } }
-                        override fun onStop(id: String?, interrupted: Boolean) { id?.let { ended(it) } }
+                        override fun onDone(id: String?) { id?.let { ended(it); phoneDone.remove(it)?.countDown() } }
+                        override fun onStop(id: String?, interrupted: Boolean) { id?.let { ended(it); phoneDone.remove(it)?.countDown() } }
                         @Deprecated("Deprecated in Java")
-                        override fun onError(id: String?) { id?.let { ended(it) }; ui.post { releaseSoon() } }
+                        override fun onError(id: String?) { id?.let { ended(it); phoneDone.remove(it)?.countDown() }; ui.post { releaseSoon() } }
                     })
                     val queued = ArrayList(waiting)
                     waiting.clear()
@@ -351,12 +402,14 @@ object Speaker {
                     tts = null
                     ready = false
                     waiting.clear()
+                    phoneDone.values.forEach { it.countDown() }
+                    phoneDone.clear()
                     onProblem?.invoke("This phone has no speech output set up (Settings, Text-to-speech).")
                 }
             }
             return
         }
-        if (!ready) waiting.add(line) else speakNow(line)
+        if (!ready) waiting.add(entry) else speakNow(entry)
     }
 
     private fun speakNow(line: Line) {
@@ -368,7 +421,11 @@ object Speaker {
         }
         takeFocus()
         val vol = android.os.Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, minOf(1f, Store.voiceLevel / 100f)) }
-        if (engine.speak(line.text, TextToSpeech.QUEUE_ADD, vol, "$epoch/phone-${sequence.incrementAndGet()}${line.label}") == TextToSpeech.ERROR) releaseSoon()
+        val id = line.id ?: "$epoch/phone-${sequence.incrementAndGet()}${line.label}"
+        if (engine.speak(line.text, TextToSpeech.QUEUE_ADD, vol, id) == TextToSpeech.ERROR) {
+            phoneDone.remove(id)?.countDown()
+            releaseSoon()
+        }
     }
 
     /** A short tone: "heard you, it is sent". Comes at once, before any reply can. */
@@ -380,16 +437,21 @@ object Speaker {
         }
     }
 
-    fun callFeedback(sent: Boolean) {
-        val pattern = if (sent) longArrayOf(0, 60) else longArrayOf(0, 90, 90, 90)
+    /** sent: one short buzz and the ack tone. Not sent: two buzzes and the nack tone; [long]: the call itself ended (three long buzzes). */
+    fun callFeedback(sent: Boolean, long: Boolean = false) {
+        val pattern = when {
+            sent -> longArrayOf(0, 60)
+            long -> longArrayOf(0, 300, 150, 300, 150, 300)
+            else -> longArrayOf(0, 90, 90, 90)
+        }
         runCatching {
             val effect = android.os.VibrationEffect.createWaveform(pattern, -1)
             appContext?.getSystemService(android.os.Vibrator::class.java)?.vibrate(effect)
         }
         if (sent) ack() else runCatching {
             val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
-            tone.startTone(ToneGenerator.TONE_PROP_NACK, 200)
-            ui.postDelayed({ tone.release() }, 600)
+            tone.startTone(if (long) ToneGenerator.TONE_CDMA_CALLDROP_LITE else ToneGenerator.TONE_PROP_NACK, if (long) 900 else 200)
+            ui.postDelayed({ tone.release() }, 1500)
         }
     }
 
@@ -411,6 +473,8 @@ object Speaker {
         track?.let { t -> runCatching { t.pause(); t.flush() } }
         waiting.clear()
         tts?.stop()
+        phoneDone.values.forEach { it.countDown() }
+        phoneDone.clear()
         releaseSoon()
     }
 }

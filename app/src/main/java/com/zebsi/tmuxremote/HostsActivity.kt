@@ -174,7 +174,7 @@ class HostsActivity : Activity() {
             menu.add("Edit").setOnMenuItemClickListener { editHost(h); true }
             menu.add("Forget host key").setOnMenuItemClickListener {
                 h.hostKey = ""
-                Store.saveHost(h)
+                Store.updateHost(h.id) { it.hostKey = "" }
                 Toast.makeText(this@HostsActivity, "The key is asked again on the next connect.", Toast.LENGTH_SHORT).show()
                 true
             }
@@ -256,6 +256,12 @@ class HostsActivity : Activity() {
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val a = auth.selectedItemPosition
+                val portNumber = parsePort(port.text.toString())
+                if (portNumber == null) {
+                    port.error = "A port is a number from 1 to 65535 (empty = 22)."
+                    port.requestFocus()
+                    return@setOnClickListener
+                }
                 val err = when {
                     addr.text.isBlank() -> "Host is missing."
                     user.text.isBlank() -> "User is missing."
@@ -267,10 +273,10 @@ class HostsActivity : Activity() {
                     Toast.makeText(this, err, Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
-                if (h.host != addr.text.toString().trim() || h.port != (port.text.toString().toIntOrNull() ?: 22)) h.hostKey = ""
+                if (h.host != addr.text.toString().trim() || h.port != portNumber) h.hostKey = ""
                 h.name = name.text.toString().trim()
                 h.host = addr.text.toString().trim()
-                h.port = port.text.toString().toIntOrNull() ?: 22
+                h.port = portNumber
                 h.user = user.text.toString().trim()
                 when (a) {
                     Auth.PASSWORD -> {
@@ -285,7 +291,13 @@ class HostsActivity : Activity() {
                     else -> { h.secret = ""; h.passphrase = "" }
                 }
                 h.auth = a
-                Store.saveHost(h)
+                // Only the fields of this editor: what the link learned meanwhile (last session,
+                // watched sessions, a new host key) stays. A host deleted meanwhile stays deleted.
+                if (isNew) Store.saveHost(h) else Store.updateHost(h.id) {
+                    it.name = h.name; it.host = h.host; it.port = h.port; it.user = h.user
+                    it.auth = h.auth; it.secret = h.secret; it.passphrase = h.passphrase
+                    if (h.hostKey.isEmpty()) it.hostKey = ""
+                }
                 dialog.dismiss()
                 refresh()
             }

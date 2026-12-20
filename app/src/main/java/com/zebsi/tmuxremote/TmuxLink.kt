@@ -27,10 +27,20 @@ data class TmuxWindow(
     /** Host time (epoch seconds) of the last output in this window. */
     val activity: Long = 0L,
     val bell: Boolean = false,
+    /** The window's active pane, like %3. */
+    val paneId: String = "",
 )
 
-class TmuxState(val sessions: List<TmuxSession>, val windows: List<TmuxWindow>, val currentId: String?, val hostTime: Long = 0L) {
+class TmuxState(
+    val sessions: List<TmuxSession>, val windows: List<TmuxWindow>, val currentId: String?, val hostTime: Long = 0L,
+    /** tmux answered, but in a form the app could not read. */
+    val malformed: Boolean = false,
+) {
     val current: TmuxSession? get() = sessions.firstOrNull { it.id == currentId }
+
+    /** The pane a session shows: the active pane of its active window. */
+    fun activePane(sessionId: String): String? =
+        windows.firstOrNull { it.sessionId == sessionId && it.active }?.paneId?.takeIf { it.isNotEmpty() }
 
     /** True when the pane the user looks at is scrolled back (tmux copy mode). */
     val scrolledBack: Boolean get() = windows.any { it.sessionId == currentId && it.active && it.inMode }
@@ -41,6 +51,9 @@ class TmuxState(val sessions: List<TmuxSession>, val windows: List<TmuxWindow>, 
 }
 
 enum class EndReason { DETACHED, EXITED, ERROR }
+
+/** How submitting a call's message ended. */
+enum class Submit { SENT, PANE_GONE, NO_LINK, OTHER_HOST, FAILED, UNKNOWN }
 
 /**
  * One SSH connection to a host with a tmux client attached on it.
@@ -89,10 +102,14 @@ object TmuxLink {
     @Volatile private var cols = 80
     @Volatile private var rows = 24
     @Volatile private var active = false
+    // The terminal screen is in front. Unlike [active] (keep polling fast), this says what the
+    // user can see: a call in a pocket keeps the link active but sees nothing.
+    @Volatile private var visible = false
     @Volatile private var wantSession = ""
     @Volatile private var stoppedAt = 0L
     @Volatile private var lastStatus: String? = null
     @Volatile private var hostKeyDeclined = false
+    @Volatile private var unreadable = false
 
     private val scrollPending = AtomicInteger(0)
     private val scrollBusy = AtomicBoolean(false)
@@ -109,9 +126,17 @@ object TmuxLink {
     /** Receives alerts for watched sessions while they are not on screen. Any thread. */
     @Volatile var alertSink: ((Host, Alert) -> Unit)? = null
 
-    /** Gets each spoken line of the session on screen while "Speak replies" is on. */
-    @Volatile var speakSink: ((TmuxScripts.Said) -> Unit)? = null
-    @Volatile private var sayOffset = -1L
+    /**
+     * Gets each reply line of the session listened to (the call's session, else the one on
+     * screen) while "Speak replies" is on. speak = false: an older line, to show only.
+     */
+    @Volatile var replySink: ((TmuxScripts.Said, Boolean) -> Unit)? = null
+    // Where we are in this host's say log. Belongs to the host: reset when another one is opened.
+    @Volatile private var sayCursor = TmuxScripts.SayCursor()
+
+    /** The tmux session id a running call listens to and submits to; null without a call. */
+    @Volatile var callTarget: String? = null
+        private set
 
     init {
         // Foreground, or reading replies out: every 2.5 s. Background with watched sessions only: every 5 s.
@@ -126,14 +151,14 @@ object TmuxLink {
     private val wantLink: Boolean get() = active || keepAlive
     val isForeground: Boolean get() = active
 
-    fun mark(sessionId: String): Mark = tracker.mark(sessionId, if (active) state.currentId else null)
+    fun mark(sessionId: String): Mark = tracker.mark(sessionId, if (visible) state.currentId else null)
 
     fun isWatched(name: String): Boolean = host?.watched?.contains(name) == true
 
     fun setWatched(name: String, on: Boolean) {
         val h = host ?: return
         if (on) h.watched.add(name) else h.watched.remove(name)
-        Store.saveHost(h)
+        Store.updateHost(h.id) { if (on) it.watched.add(name) else it.watched.remove(name) }
         keepAliveHook?.invoke(keepAlive)
         if (!keepAlive) busyHook?.invoke(false)
     }
@@ -156,6 +181,7 @@ object TmuxLink {
         rows = lines
         session.setTransport(transport)
         active = true
+        visible = true
         val c = conn
         if (c != null && host?.id == h.id) {
             val g = gen
@@ -169,7 +195,9 @@ object TmuxLink {
                 }
             }
         } else {
+            if (host != null && host?.id != h.id) endCall("Another host was opened.")
             host = h
+            sayCursor = TmuxScripts.SayCursor()
             if (wantSession.isBlank()) wantSession = h.lastSession
             state = TmuxState.EMPTY
             tracker.clear()
@@ -181,6 +209,7 @@ object TmuxLink {
     /** The screen is visible again. */
     fun resume() {
         active = true
+        visible = true
         if (host == null) return
         val away = SystemClock.elapsedRealtime() - stoppedAt
         // With watched sessions the background polls have kept checking the connection.
@@ -191,11 +220,23 @@ object TmuxLink {
     /** The screen went to the background. The connection is left alone and checked on return. */
     fun pause() {
         active = false
+        visible = false
         stoppedAt = SystemClock.elapsedRealtime()
+    }
+
+    /** The terminal screen left the front, but a call keeps the link busy: only what the user sees changes. */
+    fun hidden() {
+        visible = false
+    }
+
+    /** A call ends with the link: it must not go on listening with nowhere to send. */
+    private fun endCall(reason: String) {
+        ui.post { Call.linkEnded(reason) }
     }
 
     /** Close everything for good. */
     fun disconnect() {
+        endCall("Disconnected.")
         gen++
         mainGen++
         val c = conn
@@ -205,6 +246,7 @@ object TmuxLink {
         tty = ""
         wantSession = ""
         state = TmuxState.EMPTY
+        sayCursor = TmuxScripts.SayCursor()
         tracker.clear()
         keepAliveHook?.invoke(false)
         busyHook?.invoke(false)
@@ -296,7 +338,7 @@ object TmuxLink {
         val ok = listener?.askHostKey(h, "$algorithm $fp", h.hostKey.isNotEmpty()) ?: false
         if (ok) {
             h.hostKey = enc
-            Store.saveHost(h)
+            Store.updateHost(h.id) { it.hostKey = enc }
         } else hostKeyDeclined = true
         ok
     }
@@ -455,6 +497,7 @@ object TmuxLink {
 
     private fun end(g: Int, reason: EndReason, message: String) {
         if (g != gen) return
+        endCall(if (reason == EndReason.ERROR) "Connection ended: $message" else message.ifBlank { "The session ended." })
         gen++
         mainGen++
         val c = conn
@@ -476,19 +519,34 @@ object TmuxLink {
         transport.write(b, 0, b.size)
     }
 
-    /** All pieces of a call message, including Enter, must reach the same SSH channel. */
-    class CallInput internal constructor(private val channel: Session?) {
-        private var failed = false // accessed on tx, in typing order
-        fun write(text: String, done: ((Boolean) -> Unit)? = null) {
-            tx.execute {
-                if (!failed) failed = !writeInput(channel, text.toByteArray())
-                val success = !failed
-                if (done != null) ui.post { done(success) }
+    /** True while the link can run commands. */
+    val connected: Boolean get() = conn != null && main != null
+
+    /**
+     * A call's whole message, typed into its own pane on its own host and sent with Enter, on
+     * the control channel: what the terminal on the phone shows does not matter. Main thread callback.
+     */
+    fun submit(hostId: String, sessionId: String, paneId: String, text: String, done: (Submit) -> Unit) {
+        if (host?.id != hostId) { ui.post { done(Submit.OTHER_HOST) }; return }
+        val c = conn
+        if (c == null || main == null) { ui.post { done(Submit.NO_LINK) }; return }
+        val g = gen
+        ctl.execute {
+            val result = try {
+                if (g != gen || conn !== c) Submit.NO_LINK
+                else when (exec(c, TmuxScripts.submit(sessionId, paneId, text)).status) {
+                    0 -> Submit.SENT
+                    3 -> Submit.PANE_GONE
+                    else -> Submit.FAILED
+                }
+            } catch (e: Exception) {
+                // The command may or may not have run: never typed twice, reported instead.
+                lost(g)
+                Submit.UNKNOWN
             }
+            ui.post { done(result) }
         }
     }
-
-    fun callInput() = CallInput(main)
 
     private fun writeInput(channel: Session?, bytes: ByteArray): Boolean {
         if (channel == null || channel !== main) return false
@@ -568,37 +626,49 @@ object TmuxLink {
             if (g != gen || r.status != 0) return
             val st = TmuxScripts.parseState(r.out, tty)
             state = st
+            if (st.malformed && st.sessions.isEmpty()) {
+                unreadable = true
+                status("tmux answered, but the session list could not be read. Check the host's tmux and locale.")
+            } else if (unreadable) {
+                unreadable = false
+                status(null)
+            }
             st.current?.let { cur ->
                 wantSession = cur.name
                 host?.let { h ->
                     if (h.lastSession != cur.name) {
                         h.lastSession = cur.name
-                        Store.saveHost(h)
+                        Store.updateHost(h.id) { it.lastSession = cur.name }
                     }
                 }
             }
-            val alerts = tracker.update(st, if (active) st.currentId else null)
+            val alerts = tracker.update(st, if (visible) st.currentId else null)
             host?.let { h ->
                 // Reading replies out: stay awake for half an hour after the app left the screen, so a
                 // reply that takes a while is still heard with the screen off. Not for ever, for the battery.
                 val awaited = Store.speakReplies && stoppedAt != 0L && SystemClock.elapsedRealtime() - stoppedAt < 30 * 60 * 1000L
                 if (h.watched.isNotEmpty()) {
                     for (a in alerts) if (a.sessionName in h.watched) alertSink?.invoke(h, a)
-                    busyHook?.invoke(awaited || tracker.pending(st.sessions.filter { it.name in h.watched }.map { it.id }))
+                    busyHook?.invoke(awaited || callTarget != null || tracker.pending(st.sessions.filter { it.name in h.watched }.map { it.id }))
                 } else if (Store.speakReplies) {
-                    busyHook?.invoke(awaited)
+                    busyHook?.invoke(awaited || callTarget != null)
                 }
             }
             ui.post { listener?.onState(st) }
-            CrashLog.upload { script -> exec(c, script).status == 0 }
-            if (Store.speakReplies && tty.isNotEmpty()) {
-                val said = exec(c, TmuxScripts.sayPoll(tty, sayOffset))
-                if (g == gen && said.status == 0) {
-                    val res = TmuxScripts.parseSay(said.out, sayOffset)
-                    sayOffset = res.offset
-                    for (s in res.said) if (s.sessionId == st.currentId) speakSink?.invoke(s)
+            // Replies first: diagnostics must never hold up the next spoken line.
+            val target = callTarget
+            if (Store.speakReplies && (target != null || tty.isNotEmpty())) {
+                val cursor = sayCursor
+                val said = exec(c, TmuxScripts.sayPoll(tty, target, cursor))
+                if (g == gen && said.status == 0 && cursor === sayCursor) {
+                    val res = TmuxScripts.parseSay(said.out, cursor)
+                    sayCursor = res.cursor
+                    val listened = target ?: st.currentId
+                    res.history.lastOrNull { it.sessionId == listened }?.let { replySink?.invoke(it, false) }
+                    for (line in res.said) if (line.sessionId == listened) replySink?.invoke(line, true)
                 }
             }
+            host?.let { h -> CrashLog.upload(h.id) { script -> exec(c, script).status == 0 } }
         } catch (e: Exception) {
             lost(g)
         }
@@ -606,10 +676,22 @@ object TmuxLink {
 
     /** "Speak replies" was switched. Starts at the end of the log, so nothing old is read out. */
     fun speakingChanged(on: Boolean) {
-        sayOffset = -1L
+        sayCursor = TmuxScripts.SayCursor()
         keepAliveHook?.invoke(keepAlive)
         if (!keepAlive) busyHook?.invoke(false)
         if (on) pollSoon() else if (hasTty) command(TmuxScripts.sayOff(tty))
+    }
+
+    /**
+     * A call started (session id) or ended (null). Replies are then taken from that session
+     * only, whatever the terminal shows; the newest one already in the log is shown at once.
+     */
+    fun callTargetChanged(sessionId: String?) {
+        val old = callTarget
+        callTarget = sessionId
+        sayCursor = TmuxScripts.SayCursor()
+        if (old != null && old != sessionId && conn != null) command(TmuxScripts.sayOff(tty, old))
+        pollSoon()
     }
 
     // ------------------------------------------------------------------ actions

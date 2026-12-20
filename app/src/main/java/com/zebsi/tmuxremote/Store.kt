@@ -19,6 +19,14 @@ import javax.crypto.spec.GCMParameterSpec
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** The port typed in the host editor: empty means 22; anything but 1..65535 is refused (null). */
+fun parsePort(text: String): Int? {
+    val t = text.trim()
+    if (t.isEmpty()) return 22
+    val n = t.toIntOrNull() ?: return null
+    return if (n in 1..65535) n else null
+}
+
 /** How a host logs in. */
 object Auth {
     const val APP_KEY = 0
@@ -77,6 +85,7 @@ object Store {
 
     // ---- hosts ----
 
+    @Synchronized
     fun hosts(): MutableList<Host> {
         val arr = JSONArray(prefs.getString("hosts", "[]"))
         return MutableList(arr.length()) { Host.fromJson(arr.getJSONObject(it)) }
@@ -84,6 +93,8 @@ object Store {
 
     fun host(id: String): Host? = hosts().firstOrNull { it.id == id }
 
+    /** The host editor: saves all fields of [h], adding it when new. */
+    @Synchronized
     fun saveHost(h: Host) {
         val list = hosts()
         val i = list.indexOfFirst { it.id == h.id }
@@ -91,6 +102,19 @@ object Store {
         write(list)
     }
 
+    /**
+     * Background changes (last session, watched sessions, learned host key): change only what
+     * [change] touches on the saved record, read fresh. A host deleted in the meantime stays deleted.
+     */
+    @Synchronized
+    fun updateHost(id: String, change: (Host) -> Unit) {
+        val list = hosts()
+        val h = list.firstOrNull { it.id == id } ?: return
+        change(h)
+        write(list)
+    }
+
+    @Synchronized
     fun deleteHost(id: String) = write(hosts().filter { it.id != id })
 
     private fun write(list: List<Host>) {

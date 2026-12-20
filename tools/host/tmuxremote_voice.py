@@ -8,6 +8,9 @@
                                look at that") on as soon as Claude has written it, so the
                                listener is not left waiting in silence while the work runs.
   tmuxremote_voice.py stop     Stop: take the closing line from the reply.
+  tmuxremote_voice.py say SID TEXT
+                               Append a spoken line by hand (for a session without the hooks),
+                               with the same locking and rotation as the hooks.
 
 Spoken lines are appended to ~/.cache/tmuxremote/say.log, where the app picks them up.
 
@@ -17,6 +20,7 @@ are safe to install for every session. They never fail a turn: any error ends qu
 
 The wording Claude gets is in ~/.config/tmuxremote/voice_prompt.txt when that file exists.
 """
+import fcntl
 import json
 import os
 import re
@@ -58,13 +62,15 @@ def session_id():
     if pane:
         return tmux("display-message", "-p", "-t", pane, "#{session_id}")
     # Not started inside tmux (a session that was moved to the background and is only shown
-    # in a pane): speak into the session the phone has on screen right now, if there is one.
-    best, newest = "", 0
+    # in a pane): only when exactly one session is listened to by the phone is it clear where
+    # the reply belongs. With several, a guess could speak one session's reply into another's
+    # call, so nothing is said.
+    fresh = []
     for line in tmux("list-sessions", "-F", "#{session_id} #{@tmuxremote_voice}").splitlines():
         sid, _, stamp = line.partition(" ")
-        if stamp.isdigit() and int(stamp) > newest and abs(time.time() - int(stamp)) < FRESH_SECONDS:
-            best, newest = sid, int(stamp)
-    return best
+        if stamp.isdigit() and abs(time.time() - int(stamp)) < FRESH_SECONDS:
+            fresh.append(sid)
+    return fresh[0] if len(fresh) == 1 else ""
 
 
 def listening(sid):
@@ -165,26 +171,37 @@ def watch(path, sid, turn, offset):
 
 
 def append(sid, text):
+    """Add one line. Writers take a lock, so two hooks never interleave or lose a line. When the
+    log is long it is replaced by a shorter copy under a new file id: the app sees the new id,
+    reads the copy and goes on after the last line it had read, so the newest reply is kept."""
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
+    text = " ".join(text.split())  # one line: a tab or newline would break the log's format
     line = f"{int(time.time())}\t{sid}\t{text}\n"
-    try:
-        with open(LOG, encoding="utf-8") as f:
-            old = f.readlines()
-    except OSError:
-        old = []
-    if len(old) > KEEP_LINES * 2:
-        # Rewrite shorter. The app notices the smaller file and starts again at its end.
-        with open(LOG, "w", encoding="utf-8") as f:
-            f.writelines(old[-KEEP_LINES:] + [line])
-    else:
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write(line)
+    with open(LOG + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(LOG, encoding="utf-8") as f:
+                old = f.readlines()
+        except OSError:
+            old = []
+        if len(old) > KEEP_LINES * 2:
+            tmp = f"{LOG}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.writelines(old[-KEEP_LINES:] + [line])
+            os.replace(tmp, LOG)
+        else:
+            with open(LOG, "a", encoding="utf-8") as f:
+                f.write(line)
 
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "watch":
         watch(sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5]))
+        return
+    if mode == "say":
+        if len(sys.argv) >= 4 and sys.argv[3].strip():
+            append(sys.argv[2], for_the_ear(" ".join(sys.argv[3:])))
         return
     try:
         data = json.load(sys.stdin)

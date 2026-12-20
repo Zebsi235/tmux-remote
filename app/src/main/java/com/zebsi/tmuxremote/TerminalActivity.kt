@@ -9,6 +9,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
@@ -62,10 +63,11 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
     private lateinit var overlay: TextView
     private lateinit var extraKeys: ExtraKeys
     private lateinit var heardBar: TextView
-    private lateinit var callPanel: LinearLayout
-    private lateinit var callName: TextView
-    private lateinit var callStatus: TextView
+    private lateinit var callScreen: CallScreen
+    private lateinit var callBar: TextView
     private var dictating = false
+    // The session plain dictation types into; its words are dropped if the terminal moved on.
+    private var dictationSession: String? = null
     private var callHidden = false
     private lateinit var session: TerminalSession
 
@@ -151,6 +153,21 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         topBar.visibility = if (Store.showTopBar) View.VISIBLE else View.GONE
         content.addView(topBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        // While a call runs behind the terminal: one tap brings the call screen back. After a call
+        // ended by itself: why, until tapped away.
+        callBar = TextView(this).apply {
+            setTextColor(Color.BLACK)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            visibility = View.GONE
+            setOnClickListener {
+                if (Call.on) callHidden = false else Call.clearEndReason()
+                showCall()
+            }
+        }
+        content.addView(callBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         val frame = FrameLayout(this)
         termView = TerminalView(this, null).apply {
             isFocusable = true
@@ -168,55 +185,11 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         frame.addView(overlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
 
         // The call screen: covers the terminal while a call runs.
-        callPanel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Look.background)
-            setPadding(dp(24), dp(40), dp(24), dp(28))
-            isClickable = true
+        callScreen = CallScreen(this, onCancel = { Call.cancelUnsent() }, onHangUp = { Call.end() }, onTerminal = { callHidden = true; showCall() }).apply {
             visibility = View.GONE
+            relayout(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
         }
-        callPanel.addView(TextView(this).apply {
-            text = "ON A CALL WITH"
-            setTextColor(Look.dim)
-            letterSpacing = 0.12f
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        })
-        callName = TextView(this).apply {
-            setTextColor(Look.text)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
-            setPadding(0, dp(6), 0, dp(28))
-        }
-        callPanel.addView(callName)
-        callPanel.addView(TextView(this).apply {
-            text = "🎤"
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
-            background = Look.shape(this@TerminalActivity, Color.rgb(0x14, 0x2A, 0x20), 60, Look.green)
-        }, LinearLayout.LayoutParams(dp(120), dp(120)))
-        callStatus = TextView(this).apply {
-            setTextColor(Look.text)
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setPadding(0, dp(24), 0, 0)
-        }
-        callPanel.addView(callStatus, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        callPanel.addView(TextView(this).apply {
-            text = "A pause sends what you said. You can switch the screen off or leave the app."
-            setTextColor(Look.dim)
-            gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, 0, 0, dp(18))
-        })
-        callPanel.addView(Look.button(this, "Throw away what I just said", null, Look.text) { Call.cancelUnsent() },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
-        callPanel.addView(Look.button(this, "Hang up", Look.red, Color.WHITE) { Call.end() },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        callPanel.addView(Look.button(this, "Show the terminal", null, Look.text) { callHidden = true; showCall() },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
-        frame.addView(callPanel, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        frame.addView(callScreen, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         content.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         heardBar = TextView(this).apply {
@@ -269,9 +242,31 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
     /** The call screen follows the call, which runs on its own (see [Call]). */
     private fun showCall() {
         if (!Call.on) callHidden = false
-        callPanel.visibility = if (Call.on && !callHidden) View.VISIBLE else View.GONE
-        callName.text = Call.name
-        callStatus.text = listOf(Call.lastOutcome, Call.status).filter { it.isNotEmpty() }.joinToString("\n\n")
+        val shown = Call.on && !callHidden
+        if (shown && callScreen.visibility != View.VISIBLE) {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(termView.windowToken, 0)
+        }
+        callScreen.visibility = if (shown) View.VISIBLE else View.GONE
+        if (shown) callScreen.refresh()
+        when {
+            Call.on && callHidden -> {
+                callBar.text = "● On call with ${Call.name} — tap to return"
+                callBar.setBackgroundColor(Look.green)
+                callBar.visibility = View.VISIBLE
+            }
+            !Call.on && Call.endReason.isNotEmpty() -> {
+                callBar.text = "Call ended: ${Call.endReason}  (tap to close)"
+                callBar.setBackgroundColor(Color.rgb(0xFF, 0xAF, 0x00))
+                callBar.visibility = View.VISIBLE
+            }
+            else -> callBar.visibility = View.GONE
+        }
+    }
+
+    /** Turning the phone (any way, upside down too) only lays the call screen out again; the call goes on. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        callScreen.relayout(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
     }
 
     override fun onStop() {
@@ -280,7 +275,9 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         Call.screenVisible = false
         Call.onChange = null
         CrashLog.note("terminal screen left (call ${Call.on}, speak ${Store.speakReplies}, keep-alive ${TmuxLink.keepAlive})")
-        // A call goes on without this screen, and needs the link to stay busy.
+        // Nothing on screen is seen any more (alerts count again), but a call goes on without
+        // this screen and needs the link to stay busy.
+        TmuxLink.hidden()
         if (Call.on) return
         stopDictation()
         if (opened) TmuxLink.pause()
@@ -313,7 +310,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
 
     override fun onState(state: TmuxState) {
         bottomButton.visibility = if (state.scrolledBack) View.VISIBLE else View.GONE
-        state.current?.let { getSystemService(NotificationManager::class.java).cancel(App.alertId(it.name)) }
+        state.current?.let { getSystemService(NotificationManager::class.java).cancel(App.alertId(host.id, it.name)) }
         val sig = state.currentId + "|" + state.sessions.joinToString { it.id + it.name + it.windows + TmuxLink.mark(it.id) + TmuxLink.isWatched(it.name) } + "|" +
             state.windows.joinToString { it.sessionId + it.index + it.name + it.active }
         if (sig == shownSignature) return
@@ -652,7 +649,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         }
         Speaker.stop()
         if (dictating) {
-            stopDictation()
+            stopDictation(flush = true) // tapped Stop: the last words still count
             return
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -661,6 +658,7 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             return
         }
         dictating = true
+        dictationSession = TmuxLink.state.currentId
         extraKeys.setMic(true)
         heardBar.text = "🎤 Loading the speech model (${langName()})…"
         heardBar.visibility = View.VISIBLE
@@ -670,8 +668,16 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             }
 
             override fun onText(text: String) {
-                // A cough or a rustle comes out as one small word: not worth typing.
-                if (isNoise(text)) return
+                // A cough or a rustle comes out as one small word: not worth typing. A lone
+                // "sand" or "sent" is no send either.
+                if (isNoise(text) || isMisheardSend(text)) return
+                // Words for the session dictation started in, not for one switched to since.
+                val now = TmuxLink.state.currentId
+                if (dictationSession != null && now != dictationSession) {
+                    toast("Dictation stopped: the terminal shows another session now.")
+                    stopDictation()
+                    return
+                }
                 // "send" said on its own or at the end presses Enter, so a message can go out without a tap.
                 val (words, send) = splitSend(text)
                 if (words.isNotEmpty()) session.write("$words ")
@@ -689,10 +695,10 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         }) { if (dictating) heardBar.text = "🎤 Listening (${langName()})… tap 🎤 to stop" }
     }
 
-    private fun stopDictation() {
+    private fun stopDictation(flush: Boolean = false) {
         if (!dictating) return
         dictating = false
-        Dictation.stop()
+        Dictation.stop(flush)
         extraKeys.setMic(false)
         heardBar.visibility = View.GONE
     }
@@ -714,11 +720,20 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
         // A call has its own microphone (it takes the phone's own voice out): end plain dictation first.
         stopDictation()
         Speaker.onProblem = { toast(it) }
-        if (!Call.start(this, host.id, TmuxLink.state.current?.name ?: host.label)) {
-            toast("Android did not let the call start.")
+        // The call belongs to the session and pane on screen now, and stays with them.
+        val st = TmuxLink.state
+        val cur = st.current
+        val pane = cur?.let { st.activePane(it.id) }
+        if (TmuxLink.hostId != host.id || cur == null || pane == null) {
+            toast("Not connected to a session yet. Try again in a moment.")
             return
         }
-        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(termView.windowToken, 0)
+        Call.start(this, host.id, cur.id, pane, cur.name)?.let {
+            toast(it)
+            return
+        }
+        callHidden = false
+        showCall()
         toast("Call running. You can switch the screen off or leave the app.")
     }
 
@@ -746,6 +761,15 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        val wanted = intent?.getStringExtra("host")
+        if (wanted != null && wanted != host.id) {
+            // A notification of another host: that host first, then its session. This screen
+            // belongs to the current host, so it is replaced.
+            TmuxLink.disconnect()
+            finish()
+            startActivity(Intent(this, TerminalActivity::class.java).putExtras(intent))
+            return
+        }
         intent?.getStringExtra("session")?.let { TmuxLink.requestSession(it) }
     }
 

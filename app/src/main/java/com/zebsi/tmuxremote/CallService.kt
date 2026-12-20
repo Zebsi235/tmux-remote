@@ -30,25 +30,8 @@ class CallService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val open = PendingIntent.getActivity(
-            this, 3,
-            Intent(this, TerminalActivity::class.java)
-                .putExtra("host", intent?.getStringExtra("host"))
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val hangUp = PendingIntent.getService(
-            this, 4, Intent(this, CallService::class.java).setAction(ACTION_HANG_UP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val n = Notification.Builder(this, App.CH_CALL)
-            .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle("Call with ${intent?.getStringExtra("title") ?: "the session"}")
-            .setContentText("Listening. A pause sends, \"hang up\" ends the call.")
-            .setOngoing(true)
-            .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "Hang up", hangUp).build())
-            .build()
+        val n = note(this, intent?.getStringExtra("host"), intent?.getStringExtra("title") ?: "the session", "Listening. A pause sends, \"hang up\" ends the call.")
+        hostId = intent?.getStringExtra("host")
         if (Build.VERSION.SDK_INT >= 30) startForeground(NOTE_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         else startForeground(NOTE_ID, n)
         if (wake == null) {
@@ -77,9 +60,39 @@ class CallService : Service() {
     companion object {
         private const val ACTION_HANG_UP = "com.zebsi.tmuxremote.HANG_UP"
         private const val NOTE_ID = 2
+        private var hostId: String? = null
+
+        private fun note(ctx: Context, host: String?, title: String, text: String): Notification {
+            val open = PendingIntent.getActivity(
+                ctx, 3,
+                Intent(ctx, TerminalActivity::class.java)
+                    .putExtra("host", host)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val hangUp = PendingIntent.getService(
+                ctx, 4, Intent(ctx, CallService::class.java).setAction(ACTION_HANG_UP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            return Notification.Builder(ctx, App.CH_CALL)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle("On call: $title")
+                .setContentText(text)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(open)
+                .addAction(Notification.Action.Builder(null, "Hang up", hangUp).build())
+                .build()
+        }
+
+        /** Main thread: the notification says what the call is doing now (listening, speaking, reconnecting). */
+        fun update(ctx: Context, title: String, text: String) {
+            runCatching { ctx.getSystemService(android.app.NotificationManager::class.java).notify(NOTE_ID, note(ctx, hostId, title, text)) }
+        }
 
         /** Must be called while the app is on screen (Android rule for the microphone). False when Android refuses. */
         fun start(ctx: Context, hostId: String, title: String): Boolean = try {
+            this.hostId = hostId
             ctx.startForegroundService(Intent(ctx, CallService::class.java).putExtra("host", hostId).putExtra("title", title))
             true
         } catch (e: Exception) {

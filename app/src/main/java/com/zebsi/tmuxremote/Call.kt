@@ -5,22 +5,26 @@ import android.os.Handler
 import android.os.Looper
 
 /**
- * A call with the session the phone is attached to: the microphone keeps listening, what was
- * said is typed and sent after a pause, and replies are read out. It belongs to the app, not to
- * a screen, so it goes on with the screen off, with another app in front, and after the app was
- * swiped away; [CallService] keeps Android from stopping it. Main thread only.
+ * A call with one tmux pane: the microphone keeps listening, what was said is collected on the
+ * phone and submitted to that pane after a pause, and replies of its session are read out and
+ * shown. It belongs to the app, not to a screen, so it goes on with the screen off, with another
+ * app in front, after the app was swiped away and through screen rotation; [CallService] keeps
+ * Android from stopping it. This object owns the microphone, the call's link target and its
+ * notification: everything it started ends in [end]. Main thread only.
  */
 object Call {
     private const val SEND_AFTER_MS = 3000L
     private val ui = Handler(Looper.getMainLooper())
     private var app: Context? = null
     private var turnedSpeakOn = false
-    private var input: TmuxLink.CallInput? = null
     private var callNumber = 0
-    var lastOutcome = ""
+    private val draft = CallDraft()
+
+    /** Where the call is: the host, the tmux session and pane it was started with. Never moves. */
+    private var hostId = ""
+    var sessionId = ""
         private set
-    private var unsent = false
-    private var unsentWords = 0
+    private var paneId = ""
 
     var on = false
         private set
@@ -29,103 +33,234 @@ object Call {
     var name = ""
         private set
 
-    /** What the call is doing right now, in words for the call screen. */
-    var status = ""
-        private set(v) {
-            field = v
-            onChange?.invoke()
-        }
+    /** Words said and not sent yet, and the recogniser's current guess for the running sentence. */
+    val draftText: String get() = draft.text
+    val partial: String get() = draft.partial
 
-    /** Set by the screen that shows the call; called whenever [on] or [status] changed. */
+    /** What happened to the last thing said: sent, dropped (and why), paused. Kept until something new happens. */
+    var lastOutcome = ""
+        private set
+
+    /** The words of the last message sent, shown until new words come. */
+    var lastSent = ""
+        private set
+
+    /** The latest spoken reply of the call's session, as text. */
+    var lastReply = ""
+        private set
+
+    /** Why the last call ended when it was not the user's choice; shown after the call screen closed. */
+    var endReason = ""
+        private set
+
+    private var ready = false
+    private var sending = false
+
+    enum class Phase { LOADING, LISTENING, HEARING, SPEAKING, WAITING_TO_SEND, SENDING, RECONNECTING }
+
+    /** What the call is doing right now. */
+    val phase: Phase get() = when {
+        !ready -> Phase.LOADING
+        !TmuxLink.connected -> Phase.RECONNECTING
+        sending -> Phase.SENDING
+        Speaker.recentlySpoke -> Phase.SPEAKING
+        draft.partial.isNotEmpty() -> Phase.HEARING
+        !draft.isEmpty() -> Phase.WAITING_TO_SEND
+        else -> Phase.LISTENING
+    }
+
+    fun phaseText(p: Phase = phase): String = when (p) {
+        Phase.LOADING -> "Loading the speech model…"
+        Phase.LISTENING -> "Listening"
+        Phase.HEARING -> "Hearing you"
+        Phase.SPEAKING -> "Speaking — mic paused"
+        Phase.WAITING_TO_SEND -> "Sending after a pause…"
+        Phase.SENDING -> "Sending…"
+        Phase.RECONNECTING -> "Reconnecting — your words are kept"
+    }
+
+    /** Set by the screen that shows the call; called whenever something on it changed. */
     var onChange: (() -> Unit)? = null
 
     /** Set by the terminal screen while it is visible. */
     var screenVisible = false
 
-    // Never send while a reply is still sounding: wait until it is over and try again.
+    private fun changed() = onChange?.invoke()
+
+    // Never send while a reply is still sounding, while the user is still talking or while the
+    // link is down: wait and try again. The draft stays on the phone meanwhile.
     private val autoSend: Runnable = object : Runnable {
         override fun run() {
-            if (!on || !unsent) return
-            if (Speaker.recentlySpoke) ui.postDelayed(this, 1000) else send()
+            if (!on || draft.isEmpty() || sending) return
+            if (Speaker.recentlySpoke || draft.partial.isNotEmpty() || !TmuxLink.connected) {
+                ui.postDelayed(this, 1000)
+                changed()
+            } else send()
         }
     }
 
-    /** Must be called while the app is on screen (Android rule for the microphone). False when Android refuses. */
-    fun start(ctx: Context, hostId: String, title: String): Boolean {
-        if (on) return true
+    // Keeps the screen label and the notification true while nothing else happens (a reply ends,
+    // the link comes back).
+    private var shownPhase: Phase? = null
+    private val watcher: Runnable = object : Runnable {
+        override fun run() {
+            if (!on) return
+            // The notification only follows the big states; words come and go too fast for it.
+            val p = when (val now = phase) {
+                Phase.HEARING, Phase.WAITING_TO_SEND, Phase.SENDING -> Phase.LISTENING
+                else -> now
+            }
+            if (p != shownPhase) {
+                shownPhase = p
+                app?.let { CallService.update(it, name, phaseText(p)) }
+            }
+            changed()
+            ui.postDelayed(this, 500)
+        }
+    }
+
+    /**
+     * Must be called while the app is on screen (Android rule for the microphone). The call is
+     * bound to [sessionId] and its active pane on [hostId] now; it never follows the terminal to
+     * another session. Returns an error text, or null when the call runs.
+     */
+    fun start(ctx: Context, hostId: String, sessionId: String, paneId: String, title: String): String? {
+        if (on) return null
         val a = ctx.applicationContext
-        if (!CallService.start(a, hostId, title)) return false
-        CrashLog.note("call started with $title")
+        if (!CallService.start(a, hostId, title)) return "Android did not let the call start."
+        CrashLog.note("call started with $title ($sessionId $paneId)")
         app = a
         callNumber++
-        input = null
+        this.hostId = hostId
+        this.sessionId = sessionId
+        this.paneId = paneId
+        draft.clear()
         lastOutcome = ""
+        lastSent = ""
+        lastReply = ""
+        endReason = ""
+        ready = false
+        sending = false
         on = true
         name = title
-        unsent = false
-        unsentWords = 0
         turnedSpeakOn = !Store.speakReplies
         if (turnedSpeakOn) {
             Store.speakReplies = true
             TmuxLink.speakingChanged(true)
         }
-        status = "Loading the speech model…"
-        Dictation.start(a, Store.speechLang, heard, call = true) { if (on) status = "Listening…" }
+        TmuxLink.callTargetChanged(sessionId)
+        val mine = callNumber
+        Dictation.start(a, Store.speechLang, heard, call = true) {
+            if (on && mine == callNumber) {
+                ready = true
+                changed()
+            }
+        }
         Speaker.say(
             if (Store.speechLang == "de") "Anruf läuft. Nach einer kurzen Pause wird gesendet. Sag auflegen zum Beenden."
             else "Call started. Just talk, a short pause sends it. Say hang up to end."
         )
-        return true
+        shownPhase = null
+        ui.post(watcher)
+        changed()
+        return null
     }
 
+    /** Hang up: everything the call started stops, what was not sent is thrown away. */
     fun end() {
         if (!on) return
-        CrashLog.note("call ended (screen ${if (screenVisible) "visible" else "away"})")
+        CrashLog.note("call ended (screen ${if (screenVisible) "visible" else "away"}, ${draft.words} unsent words discarded)")
         on = false
-        input = null
+        ready = false
+        sending = false
         ui.removeCallbacks(autoSend)
-        unsent = false
-        unsentWords = 0
+        ui.removeCallbacks(watcher)
+        draft.clear()
         Dictation.stop()
         Speaker.stop() // no tone: hanging up needs no "sent" sound
         app?.let { CallService.stop(it) }
+        TmuxLink.callTargetChanged(null)
         if (turnedSpeakOn) {
             Store.speakReplies = false
             TmuxLink.speakingChanged(false)
         }
         // The link was kept busy for the call; without a screen it goes back to resting.
         if (!screenVisible) TmuxLink.pause()
-        status = ""
+        changed()
     }
 
-    /** Throw away what was said and not yet sent. */
+    /** The call ends for a reason the user did not choose: say so on screen and with a cue that outlasts the call. */
+    private fun endBecause(reason: String) {
+        if (!on) return
+        CrashLog.note("call ends: $reason")
+        end()
+        endReason = reason
+        Speaker.callFeedback(sent = false, long = true)
+        app?.let { android.widget.Toast.makeText(it, "Call ended: $reason", android.widget.Toast.LENGTH_LONG).show() }
+        changed()
+    }
+
+    fun clearEndReason() {
+        endReason = ""
+    }
+
+    /** The link was closed for good (disconnect, session exit, another host): the call cannot go on. */
+    fun linkEnded(reason: String) = endBecause(reason)
+
+    /** Throw away what was said and not yet sent. Nothing at the terminal's prompt is touched. */
     fun cancelUnsent() {
         if (!on) return
         ui.removeCallbacks(autoSend)
-        if (unsent) {
-            unsent = false
-            unsentWords = 0
-            input?.write("\u0015") // Ctrl-U: clear the input line
-            input = null
-            dropped("", "cancelled")
+        if (!draft.isEmpty()) {
+            val words = draft.text
+            draft.clear()
+            dropped(words, "thrown away")
         }
-        status = "Thrown away. Listening…"
+        changed()
+    }
+
+    /** A reply line of the call's session; [speak] false: it was already in the log when the call began. */
+    fun reply(text: String, speak: Boolean) {
+        if (!on) return
+        lastReply = text
+        changed()
     }
 
     private fun send() {
-        unsent = false
-        unsentWords = 0
-        val writer = input ?: TmuxLink.callInput()
-        input = null
+        val text = draft.take()
+        if (text.isEmpty()) return
+        sending = true
+        changed()
         val mine = callNumber
-        writer.write("\r") { success ->
-            if (!on || mine != callNumber) return@write
-            if (success) {
-                Speaker.callFeedback(sent = true)
-                CrashLog.note("call sent a message (screen ${if (screenVisible) "visible" else "away"})")
-                lastOutcome = "Sent"
-                status = "Sent. Waiting for the reply…"
-            } else dropped("", "connection lost")
+        TmuxLink.submit(hostId, sessionId, paneId, text) { result ->
+            if (!on || mine != callNumber) return@submit
+            sending = false
+            when (result) {
+                Submit.SENT -> {
+                    Speaker.callFeedback(sent = true)
+                    CrashLog.note("call sent ${text.split(' ').size} words (screen ${if (screenVisible) "visible" else "away"})")
+                    lastSent = text
+                    lastOutcome = "Sent"
+                }
+                Submit.NO_LINK -> {
+                    // Not typed anywhere yet: keep it and try again when the link is back.
+                    draft.restore(text)
+                    lastOutcome = "Not sent yet — reconnecting"
+                    ui.removeCallbacks(autoSend)
+                    ui.postDelayed(autoSend, 1500)
+                }
+                Submit.PANE_GONE -> {
+                    dropped(text, "the session's pane is gone")
+                    endBecause("$name is no longer there.")
+                }
+                Submit.OTHER_HOST -> {
+                    dropped(text, "another host is open")
+                    endBecause("Another host was opened.")
+                }
+                Submit.FAILED -> dropped(text, "tmux refused it")
+                Submit.UNKNOWN -> dropped(text, "connection lost while sending; check the session")
+            }
+            changed()
         }
     }
 
@@ -133,73 +268,72 @@ object Call {
         val count = if (text.isEmpty()) 0 else text.split(' ').size
         CrashLog.note("call dropped $count words: $reason")
         Speaker.callFeedback(sent = false)
-        val note = if (text.isEmpty()) "Dropped — $reason" else "Dropped — $reason: ${text.take(80)}"
-        lastOutcome = note
-        onChange?.invoke()
-        app?.let { android.widget.Toast.makeText(it, note, android.widget.Toast.LENGTH_SHORT).show() }
+        lastOutcome = if (text.isEmpty()) "Dropped — $reason" else "Dropped — $reason: ${text.take(80)}"
+        changed()
     }
 
-    private fun scheduleSend() {
+    /** Re-arm the pause timer when it is wanted and not running; stop it while the user talks. */
+    private fun rearm() {
         ui.removeCallbacks(autoSend)
-        if (unsent) ui.postDelayed(autoSend, if (unsentWords < 3) SEND_AFTER_MS + 2000 else SEND_AFTER_MS)
+        if (on && draft.timerWanted() && !sending) ui.postDelayed(autoSend, draft.pauseMs(SEND_AFTER_MS))
     }
 
     private val heard = object : Dictation.Callback {
         override fun onPartial(text: String) {
             if (!on) return
-            // Still talking: wait with sending.
-            if (text.isNotEmpty()) ui.removeCallbacks(autoSend)
-            status = text.ifEmpty { if (Speaker.isSpeaking) "Speaking…" else if (unsent) "Sending in a moment…" else "Listening…" }
+            draft.partial = text
+            // Still talking: wait with sending. A guess withdrawn to nothing re-arms the pause.
+            rearm()
+            changed()
         }
 
         override fun onText(text: String) {
             if (!on) return
-            if (isHangUpWord(text)) {
-                end()
-                return
+            when (draft.hear(text)) {
+                CallDraft.Heard.HANG_UP -> { end(); return }
+                CallDraft.Heard.CANCEL -> { ui.removeCallbacks(autoSend); lastOutcome = "Thrown away"; Speaker.callFeedback(sent = false) }
+                // A cough or a rustle comes out as one small word: not worth sending.
+                CallDraft.Heard.NOISE -> CrashLog.note("call ignored a noise word")
+                CallDraft.Heard.MISHEARD -> { lastOutcome = "Not sure I heard \"send\" — say it again"; CrashLog.note("call ignored a lone \"$text\"") }
+                CallDraft.Heard.NOTHING_TO_SEND -> lastOutcome = "Nothing to send yet"
+                CallDraft.Heard.SEND -> { ui.removeCallbacks(autoSend); send(); return }
+                // Nobody says "send" in a talk: a pause sends.
+                CallDraft.Heard.ADDED -> { lastSent = ""; lastOutcome = "" }
             }
-            if (isCancelWord(text)) {
-                cancelUnsent()
-                return
-            }
-            // A cough or a rustle comes out as one small word: not worth typing, let alone sending.
-            if (isNoise(text)) {
-                onDropped(text, "short noise")
-                return
-            }
-            val (words, send) = splitSend(text)
-            ui.removeCallbacks(autoSend)
-            if (words.isNotEmpty()) {
-                val writer = input ?: TmuxLink.callInput().also { input = it }
-                writer.write("$words ")
-                unsent = true
-                unsentWords += words.split(" ").size
-            }
-            if (send) {
-                send()
-            } else if (unsent) {
-                // Nobody says "send" in a talk: a pause sends. A word or two may be the start of a
-                // sentence with a thinking pause after it, so that waits longer.
-                scheduleSend()
-                status = "Sending in a moment…"
-            }
+            rearm()
+            changed()
+        }
+
+        override fun onSegmentEnd() {
+            if (!on) return
+            draft.partial = ""
+            rearm()
+            changed()
         }
 
         override fun onDropped(text: String, reason: String) {
             if (!on) return
             dropped(text, reason)
-            scheduleSend()
+            rearm()
+        }
+
+        override fun onPausedSpeech(text: String) {
+            if (!on) return
+            // Could be the phone's own voice: no buzz, no claim whose words these were.
+            CrashLog.note("call: ${text.split(' ').size} words while the mic was paused")
+            lastOutcome = "Mic was paused while I spoke — say it again if it was you"
+            changed()
         }
 
         override fun onListening() {
             if (on && Store.listenTick) Speaker.tick()
+            changed()
         }
 
         override fun onError(message: String) {
             if (!on) return
             CrashLog.note("call microphone error: $message")
-            Speaker.say(if (Store.speechLang == "de") "Das Mikrofon ist ausgefallen, der Anruf endet." else "The microphone stopped, the call ends.")
-            end()
+            endBecause("The microphone stopped.")
         }
     }
 }

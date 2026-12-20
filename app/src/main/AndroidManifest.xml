@@ -31,7 +31,9 @@
 
         <activity
             android:name=".HostsActivity"
-            android:exported="true">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode"
+            android:exported="true"
+            android:screenOrientation="fullUser">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -43,6 +45,7 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale"
             android:exported="false"
             android:launchMode="singleTop"
+            android:screenOrientation="fullUser"
             android:windowSoftInputMode="adjustResize|stateAlwaysHidden" />
 
         <service

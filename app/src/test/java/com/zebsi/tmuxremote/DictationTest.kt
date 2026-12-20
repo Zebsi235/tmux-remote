@@ -10,7 +10,7 @@ class DictationTest {
 
     @Test
     fun sendOnItsOwnOrAtTheEnd() {
-        for (s in listOf("send", "enter", "senden", "abschicken", " Send ", "enter send", "sent", "send soon".replace("soon", "sen"), "send sen sent")) {
+        for (s in listOf("send", "enter", "senden", "abschicken", " Send ", "enter send", "send soon".replace("soon", "sen"), "send sen sent")) {
             assertEquals(s, "" to true, splitSend(s))
         }
         assertEquals("test" to true, splitSend("test send"))
@@ -20,6 +20,17 @@ class DictationTest {
             assertEquals(s, s to false, splitSend(s))
         }
         assertEquals("" to false, splitSend(""))
+    }
+
+    @Test
+    fun aLoneMisheardSendIsNeverEnter() {
+        // Review finding 3: "sand" on its own pressed Enter on whatever was at the prompt.
+        for (s in listOf("sand", "sent", " Sand ", "sen", "sand sent")) {
+            assertEquals(s, false, splitSend(s).second)
+            assertTrue(s, isMisheardSend(s))
+        }
+        for (s in listOf("send", "sand castle", "the message was sent", "")) assertFalse(s, isMisheardSend(s))
+        assertEquals("" to true, splitSend("send sand"))
     }
 
     @Test

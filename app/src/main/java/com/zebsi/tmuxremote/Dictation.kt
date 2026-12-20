@@ -10,6 +10,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.io.File
 import java.io.InputStream
 import kotlin.concurrent.thread
@@ -36,10 +37,18 @@ fun splitSend(sentence: String): Pair<String, Boolean> {
     if (words.isEmpty()) return "" to false
     val low = words.map { it.lowercase() }
     if (low.any { it in SEND_WORDS } && low.all { it in SEND_WORDS || it in SEND_MISHEARD }) return "" to true
-    if (low.size <= 2 && low.all { it in SEND_WORDS || it in SEND_MISHEARD }) return "" to true
     var end = words.size
     while (end > 0 && low[end - 1] in SEND_WORDS) end--
     return words.subList(0, end).joinToString(" ") to (end < words.size)
+}
+
+/**
+ * True when a sentence is only what "send" is often misheard as ("sand", "sent"), with no real
+ * send word. It is neither text nor a send: on its own such a word must never press Enter.
+ */
+fun isMisheardSend(sentence: String): Boolean {
+    val low = sentence.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return low.isNotEmpty() && low.size <= 2 && low.all { it in SEND_MISHEARD }
 }
 
 private val HANG_UP = setOf("hang up", "hangup", "end call", "auflegen", "anruf beenden")
@@ -81,6 +90,30 @@ object Dictation {
 
         /** In a call with "Don't listen while speaking": a reply is over and the microphone counts again. */
         fun onListening() {}
+
+        /** A spoken segment ended, with or without words (a withdrawn partial ends as an empty one). */
+        fun onSegmentEnd() {}
+
+        /**
+         * In a call: words heard while a reply played or just after. They may be the phone's own
+         * voice, so they are neither sent nor reported as the user's.
+         */
+        fun onPausedSpeech(text: String) {}
+    }
+
+    /** Loudness of the microphone audio that can become a message, 0..1; 0 while it is paused. Any thread. */
+    @Volatile var level = 0f
+        private set
+
+    /** Maps the loudness of 16-bit samples to 0..1: quiet room about 0, normal talking 0.5-0.9. */
+    internal fun levelOf(buf: ShortArray, offset: Int, size: Int): Float {
+        if (size <= 0) return 0f
+        var sum = 0.0
+        for (i in offset until offset + size) { val v = buf[i].toDouble(); sum += v * v }
+        val rms = kotlin.math.sqrt(sum / size) / 32768.0
+        if (rms <= 0.0) return 0f
+        val db = 20 * kotlin.math.log10(rms)
+        return ((db + 55) / 40).toFloat().coerceIn(0f, 1f)
     }
 
     val LANGUAGES = listOf("de", "en")
@@ -107,24 +140,47 @@ object Dictation {
         @Volatile private var run = true
 
         @SuppressLint("MissingPermission")
+        private fun open(): AudioRecord? = try {
+            val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 3200) * 2)
+            if (ar.state != AudioRecord.STATE_INITIALIZED) {
+                ar.release()
+                null
+            } else {
+                ar.startRecording()
+                if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    ar.release()
+                    null
+                } else ar
+            }
+        } catch (e: Exception) {
+            CrashLog.note("call microphone open failed: $e")
+            null
+        }
+
         fun start() {
             thread(name = "call-mic") {
-                val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                val ar = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 3200) * 2)
-                if (ar.state != AudioRecord.STATE_INITIALIZED) {
-                    ar.release()
-                    rec.close()
-                    ui.post { listener.onError(Exception("The microphone could not be opened.")) }
-                    return@thread
+                var ar = open()
+                var echo: AcousticEchoCanceler? = null
+                var noise: NoiseSuppressor? = null
+                fun effects(r: AudioRecord) {
+                    runCatching { echo?.release() }
+                    runCatching { noise?.release() }
+                    echo = runCatching { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(r.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
+                    noise = runCatching { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(r.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
                 }
-                val echo = runCatching { if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(ar.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
-                val noise = runCatching { if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(ar.audioSessionId)?.apply { enabled = true } else null }.getOrNull()
+                var failure: String? = null
                 try {
-                    ar.startRecording()
+                    if (ar == null) {
+                        failure = "The microphone could not be opened."
+                        return@thread
+                    }
+                    effects(ar)
                     val buf = ShortArray(1600)
                     val stamp = AudioTimestamp()
                     val gate = CallAudioGate()
                     var framesRead = 0L
+                    var reopened = 0L // when the recorder was last opened again, to allow one retry at a time
                     var sink = if (Store.halfDuplex) filtered else listener
                     fun changeSink(next: RecognitionListener) {
                         if (next === sink) return
@@ -136,6 +192,7 @@ object Dictation {
                     }
                     fun decode(target: RecognitionListener, offset: Int, size: Int) {
                         changeSink(target)
+                        level = if (target === muted) 0f else maxOf(levelOf(buf, offset, size), level * 0.6f)
                         val samples = if (offset == 0) buf else buf.copyOfRange(offset, offset + size)
                         if (rec.acceptWaveForm(samples, size)) {
                             val result = rec.result
@@ -146,17 +203,42 @@ object Dictation {
                         }
                     }
                     while (run) {
-                        val n = ar.read(buf, 0, buf.size)
-                        if (n < 0) break
+                        val r = ar!!
+                        val n = r.read(buf, 0, buf.size)
+                        if (n < 0) {
+                            // The audio device went away (Bluetooth switch, another app took the
+                            // microphone). One reopen; a second failure soon after ends the call.
+                            level = 0f
+                            CrashLog.note("call microphone read failed ($n)")
+                            runCatching { r.stop() }
+                            r.release()
+                            ar = null
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - reopened < 10_000 || !run) {
+                                failure = "The microphone stopped ($n)."
+                                break
+                            }
+                            reopened = now
+                            Thread.sleep(300)
+                            ar = open()
+                            if (ar == null) {
+                                failure = "The microphone stopped and could not be opened again."
+                                break
+                            }
+                            effects(ar)
+                            framesRead = 0L
+                            CrashLog.note("call microphone opened again")
+                            continue
+                        }
                         if (n == 0) continue
                         val readEnd = System.nanoTime()
                         val target = if (Store.halfDuplex) filtered else listener
                         val ranges = if (target === filtered) {
-                            val first = if (ar.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                            val first = if (r.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
                                 // After a recorder overrun, unread frames older than its buffer
                                 // are gone. Re-anchor the counter instead of dating all later
                                 // speech before the overrun.
-                                framesRead = maxOf(framesRead, stamp.framePosition - ar.bufferSizeInFrames - n)
+                                framesRead = maxOf(framesRead, stamp.framePosition - r.bufferSizeInFrames - n)
                                 (stamp.nanoTime + (framesRead - stamp.framePosition) * 62_500L)
                                     .coerceAtMost(readEnd - n * 62_500L)
                             } else readEnd - n * 62_500L
@@ -171,15 +253,18 @@ object Dictation {
                         }
                     }
                     val result = rec.finalResult
-                    ui.post { sink.onFinalResult(result) }
-                } catch (e: Exception) {
-                    ui.post { listener.onError(e) }
+                    val last = sink
+                    ui.post { last.onFinalResult(result) }
+                } catch (e: Throwable) {
+                    failure = e.message ?: e.javaClass.simpleName
                 } finally {
-                    runCatching { ar.stop() }
-                    ar.release()
+                    level = 0f
+                    ar?.let { runCatching { it.stop() }; it.release() }
                     runCatching { echo?.release() }
                     runCatching { noise?.release() }
                     rec.close()
+                    val why = failure
+                    if (why != null && run) ui.post { listener.onError(Exception(why)) }
                 }
             }
         }
@@ -286,37 +371,48 @@ object Dictation {
                             }
 
                             override fun onResult(hypothesis: String?) {
+                                if (mine != session) return
                                 val t = text(hypothesis, "text")
-                                if (mine == session && t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
+                                if (t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
+                                if (mine == session) cb.onSegmentEnd()
                             }
 
                             override fun onFinalResult(hypothesis: String?) {
+                                // After stop() only an explicit "stop and keep what was said" lets the last words in.
+                                if (mine != session && mine != flushSession) return
                                 val t = text(hypothesis, "text")
-                                if ((!call || mine == session) && t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
+                                if (t.isNotEmpty() && keep(t, hypothesis)) cb.onText(t)
+                                if (mine == session) cb.onSegmentEnd()
                             }
 
                             /**
-                             * A finished sentence is dropped when the phone's voice was heard in it,
-                             * when it ends while a reply still sounds (or just did), when its words
-                             * are the reply's own, and in a call when the recogniser itself is
-                             * unsure of it: music and road noise come out as long strings of
-                             * words it has little confidence in.
+                             * A finished sentence is held back when it was heard while a reply
+                             * played or just after (it may be the phone's own voice: reported as
+                             * paused, never as the user's words), and in a call when the
+                             * recogniser itself is unsure of it: music and road noise come out as
+                             * long strings of words it has little confidence in.
                              */
                             private fun keep(t: String, json: String?): Boolean {
                                 val wasBarge = barged
                                 barged = false
                                 val wasEcho = own()
-                                val why = when {
-                                    muted -> "heard while speaking"
+                                val paused = when {
+                                    muted -> true
                                     wasBarge && !wasEcho -> return true
-                                    wasEcho -> "heard while speaking"
-                                    !filtered && Speaker.recentlySpoke -> "right after speaking"
-                                    !filtered && Speaker.soundsLikeOwn(t) -> "the reply's own words"
-                                    call && confidence(json) < MIN_CONFIDENCE -> "unsure (%.2f)".format(confidence(json))
-                                    else -> return true
+                                    wasEcho -> true
+                                    !filtered && Speaker.recentlySpoke -> true
+                                    !filtered && Speaker.soundsLikeOwn(t) -> true
+                                    else -> false
                                 }
-                                if (call) cb.onDropped(t, why)
-                                return false
+                                if (paused) {
+                                    if (call) cb.onPausedSpeech(t)
+                                    return false
+                                }
+                                if (call && confidence(json) < MIN_CONFIDENCE) {
+                                    cb.onDropped(t, "unsure (%.2f)".format(confidence(json)))
+                                    return false
+                                }
+                                return true
                             }
 
                             override fun onError(exception: Exception?) {
@@ -343,8 +439,15 @@ object Dictation {
         }
     }
 
-    /** Stop listening; the words of the running sentence still arrive through onText. */
-    fun stop() {
+    // A stopped recording whose last words may still come in (explicit Stop of plain dictation).
+    private var flushSession = -1
+
+    /**
+     * Stop listening. With [flush] (the user tapped Stop) the words of the running sentence still
+     * arrive through onText; otherwise (cancel, dismiss, switch, hang up) they are thrown away.
+     */
+    fun stop(flush: Boolean = false) {
+        flushSession = if (flush) session else -1
         session++
         mic?.stop()
         mic = null

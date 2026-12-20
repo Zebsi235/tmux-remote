@@ -49,8 +49,11 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
         val mic = Button(a).apply { text = "🎤 Dictate" }
         val lang = Button(a).apply { text = langLabel(Store.speechLang) }
 
-        fun stop() {
-            if (listening) Dictation.stop()
+        var open = true // this dialog is still on screen; callbacks of a closed one do nothing
+
+        /** [flush]: the user tapped Stop, the last words still come in; otherwise they are dropped. */
+        fun stop(flush: Boolean = false) {
+            if (listening) Dictation.stop(flush)
             listening = false
             mic.text = "🎤 Dictate"
             heard.visibility = View.GONE
@@ -72,10 +75,11 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
             heard.visibility = View.VISIBLE
             Dictation.start(a, Store.speechLang, object : Dictation.Callback {
                 override fun onPartial(text: String) {
-                    if (listening) heard.text = text.ifEmpty { "Listening…" }
+                    if (open && listening) heard.text = text.ifEmpty { "Listening…" }
                 }
 
                 override fun onText(text: String) {
+                    if (!open || isMisheardSend(text)) return
                     val (words, send) = splitSend(text)
                     if (words.isNotEmpty()) insert(words)
                     if (send) {
@@ -95,7 +99,7 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
 
         mic.setOnClickListener {
             when {
-                listening -> stop()
+                listening -> stop(flush = true)
                 a.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED -> {
                     a.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 31)
                     Toast.makeText(a, "Allow the microphone, then tap Dictate again.", Toast.LENGTH_LONG).show()
@@ -129,11 +133,14 @@ class ComposeBox(private val a: Activity, private val send: (text: String, enter
             .setNegativeButton("Cancel", null)
             .create()
         sendNow = {
-            sent = true
-            send(input.text.toString(), true)
-            dialog.dismiss()
+            if (open) {
+                sent = true
+                send(input.text.toString(), true)
+                dialog.dismiss()
+            }
         }
         dialog.setOnDismissListener {
+            open = false
             stop()
             // Cancelled text is kept for the next time.
             draft = if (sent) "" else input.text.toString()
