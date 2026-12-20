@@ -51,6 +51,10 @@ fun isMisheardSend(sentence: String): Boolean {
     return low.isNotEmpty() && low.size <= 2 && low.all { it in SEND_MISHEARD }
 }
 
+// Short answers to a question of the assistant: kept even when the recogniser is less sure.
+private val SHORT_ANSWERS = setOf("yes", "no", "yeah", "nope", "okay", "ok", "sure", "go ahead", "do it", "stop", "wait", "right", "correct",
+    "ja", "nein", "genau", "mach das", "stopp", "warte", "passt")
+
 private val HANG_UP = setOf("hang up", "hangup", "end call", "auflegen", "anruf beenden")
 
 private val CANCEL = setOf("scratch that", "cancel that", "cancel", "delete that", "never mind", "abbrechen", "lösch das", "vergiss das", "streich das")
@@ -434,7 +438,8 @@ object Dictation {
                                 // Road noise comes out as one or two short words ("rome", "see",
                                 // "some"): those need far more certainty than a sentence, and are
                                 // set aside quietly, without the drop cue.
-                                if (call && count <= 2 && conf < MIN_SHORT_CONFIDENCE && !isHangUpWord(t) && !isCancelWord(t)) {
+                                if (call && count <= 2 && conf < MIN_SHORT_CONFIDENCE && !isHangUpWord(t) && !isCancelWord(t) &&
+                                    !splitSend(t).second && t.lowercase() !in SHORT_ANSWERS) {
                                     cb.onIgnored(t, "stray word (%.2f)".format(conf))
                                     return false
                                 }

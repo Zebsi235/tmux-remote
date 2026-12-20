@@ -728,7 +728,8 @@ class TerminalActivity : Activity(), TmuxLink.Listener, TerminalViewClient, Term
             return
         }
         TmuxLink.resolveCallTarget(cur.id) { target ->
-            if (isFinishing || Call.on) return@resolveCallTarget
+            // The microphone may only start while this screen is in front (Android rule).
+            if (isFinishing || !started || Call.on) return@resolveCallTarget
             if (target == null) {
                 toast("Could not reach the session. Try again in a moment.")
                 return@resolveCallTarget

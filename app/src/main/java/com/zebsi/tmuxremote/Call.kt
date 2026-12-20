@@ -351,6 +351,7 @@ object Call {
             if (!on) return
             note("call ignored \"$text\": $reason")
             lastOutcome = "Ignored a stray word: $text"
+            Speaker.softBuzz()
             keepArmed()
             changed()
         }

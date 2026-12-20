@@ -232,15 +232,19 @@ object TmuxLink {
     }
 
     /** A call ends with the link: it must not go on listening with nowhere to send. */
-    private fun endCall(reason: String) {
+    private fun endCall(reason: String?) {
         // At once, not only with the call: a poll on the next host must not use this target.
+        // The host hook stops writing for the call's session while the link is still there.
+        val t = callTarget
         callTarget = null
-        ui.post { Call.linkEnded(reason) }
+        if (t != null && conn != null) command(TmuxScripts.sayOff(tty, t))
+        // Null: the user chose it (disconnect), so no "ended by itself" cue or notice.
+        ui.post { if (reason == null) Call.end() else Call.linkEnded(reason) }
     }
 
     /** Close everything for good. */
     fun disconnect() {
-        endCall("Disconnected.")
+        endCall(null)
         gen++
         mainGen++
         val c = conn

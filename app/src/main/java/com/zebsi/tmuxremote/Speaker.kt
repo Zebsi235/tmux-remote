@@ -230,15 +230,15 @@ object Speaker {
                 var first = -1L
                 val played = AtomicInteger()
                 val piecesDone = AtomicInteger() // pieces fully said
+                // The library reads the text as plain UTF-8, which Java does not hand over for
+                // signs beyond the basic plane (emoji), and it has nothing to say without a letter.
+                val plain = text.filter { !it.isSurrogate() && !it.isISOControl() }
                 try {
                     if (mine != epoch) return@execute
                     if (voiceBroken) {
                         sayWithPhoneAndWait(ctx, line, mine)
                         return@execute
                     }
-                    // The library reads the text as plain UTF-8, which Java does not hand over for
-                    // signs beyond the basic plane (emoji), and it has nothing to say without a letter.
-                    val plain = text.filter { !it.isSurrogate() && !it.isISOControl() }
                     if (plain.any { it.isLetterOrDigit() }) first = speakPacked(ctx, plain, mine, label, played, piecesDone)
                 } catch (e: Throwable) {
                     Log.w(TAG, "packed voice failed", e)
@@ -246,7 +246,8 @@ object Speaker {
                     // Never the whole line again after part of it was heard: that is what sounds
                     // like two voices or a stutter. The phone says only the pieces not said yet.
                     CrashLog.note("packed voice failed after ${played.get()} chunks, ${piecesDone.get()} pieces: $e")
-                    val rest = if (played.get() == 0) text else speechPieces(text).drop(piecesDone.get() + 1).joinToString(" ")
+                    // The piece that failed is skipped whole (part of it may have been heard).
+                    val rest = if (played.get() == 0) text else speechPieces(plain).drop(piecesDone.get() + 1).joinToString(" ")
                     if (rest.isNotBlank() && mine == epoch) runCatching { sayWithPhoneAndWait(ctx, Line(rest, line.label), mine) }
                 } finally {
                     pending.decrementAndGet()
@@ -456,6 +457,13 @@ object Speaker {
             val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
             tone.startTone(if (long) ToneGenerator.TONE_CDMA_CALLDROP_LITE else ToneGenerator.TONE_PROP_NACK, if (long) 900 else 200)
             ui.postDelayed({ tone.release() }, 1500)
+        }
+    }
+
+    /** One short, light buzz: something was heard and set aside as noise. */
+    fun softBuzz() {
+        runCatching {
+            appContext?.getSystemService(android.os.Vibrator::class.java)?.vibrate(android.os.VibrationEffect.createOneShot(30, 80))
         }
     }
 
